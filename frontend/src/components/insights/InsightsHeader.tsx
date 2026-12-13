@@ -150,7 +150,7 @@ export function InsightsHeader() {
             {greeting()}{nickname ? `，${nickname}` : ''}
           </p>
           <span className="text-xs text-muted-foreground tabular-nums">
-            {overview.year} 年 {overview.month} 月
+            {overview.year} 年 {overview.month} 月 · CNY
           </span>
         </div>
 

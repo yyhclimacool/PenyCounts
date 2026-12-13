@@ -323,11 +323,13 @@ export default function TransactionsPage() {
       setDialogOpen(false);
       fetchTransactions();
       useDataStore.getState().invalidateTransactions();
+      useDataStore.getState().invalidateSocialGifts();
       if (memberTags.length > 0) {
         useDataStore.getState().invalidateMembers();
       }
-    } catch {
-      addToast({ title: '操作失败', variant: 'destructive' });
+    } catch (err) {
+      const message = (err as { response?: { data?: { error?: string } } }).response?.data?.error;
+      addToast({ title: message ?? '操作失败', variant: 'destructive' });
     } finally {
       setSubmitting(false);
     }
@@ -342,6 +344,7 @@ export default function TransactionsPage() {
       setDeletingId(null);
       fetchTransactions();
       useDataStore.getState().invalidateTransactions();
+      useDataStore.getState().invalidateSocialGifts();
     } catch {
       addToast({ title: '删除失败', variant: 'destructive' });
     }
@@ -361,6 +364,7 @@ export default function TransactionsPage() {
       if (result.imported > 0) {
         fetchTransactions();
         useDataStore.getState().invalidateTransactions();
+        useDataStore.getState().invalidateSocialGifts();
         useDataStore.getState().invalidateMembers();
         useDataStore.getState().invalidateCategories();
       }
@@ -383,6 +387,7 @@ export default function TransactionsPage() {
       if (dateTo) filters.end_date = dateTo;
       if (minAmount) filters.min_amount = minAmount;
       if (maxAmount) filters.max_amount = maxAmount;
+      if (searchText.trim()) filters.search = searchText.trim();
       await transactionsService.exportCsv(filters);
       addToast({ title: '导出成功' });
     } catch {
@@ -687,12 +692,12 @@ export default function TransactionsPage() {
       ) : (
         <div className="flex flex-col gap-4">
           {grouped.map(([monthKey, txs]) => {
-            const monthIncome = txs
-              .filter((t) => t.type === 'income')
-              .reduce((s, t) => s + parseFloat(t.amount), 0);
-            const monthExpense = txs
-              .filter((t) => t.type === 'expense')
-              .reduce((s, t) => s + parseFloat(t.amount), 0);
+            const totals = new Map<string, { income: number; expense: number }>();
+            for (const tx of txs) {
+              const amounts = totals.get(tx.currency) ?? { income: 0, expense: 0 };
+              amounts[tx.type] += Math.round(Number(tx.amount) * 100);
+              totals.set(tx.currency, amounts);
+            }
             return (
             <div key={monthKey}>
               <div className="flex items-center gap-2 mb-2 px-1">
@@ -700,12 +705,15 @@ export default function TransactionsPage() {
                   {dayjs(monthKey + '-01').format('YYYY年M月')}
                 </span>
                 <div className="flex-1 h-px bg-border" />
-                <span className="text-xs text-income tabular-nums">
-                  +{formatCurrency(monthIncome, 'CNY')}
-                </span>
-                <span className="text-xs text-expense tabular-nums">
-                  -{formatCurrency(monthExpense, 'CNY')}
-                </span>
+                <div className="flex flex-col items-end text-xs tabular-nums">
+                  {Array.from(totals, ([currency, amounts]) => (
+                    <div key={currency} className="flex flex-wrap justify-end gap-2">
+                      <span className="text-muted-foreground">{currency}</span>
+                      <span className="text-income">+{formatCurrency(amounts.income / 100, currency)}</span>
+                      <span className="text-expense">-{formatCurrency(amounts.expense / 100, currency)}</span>
+                    </div>
+                  ))}
+                </div>
                 <span className="text-xs text-muted-foreground tabular-nums">
                   {txs.length}笔
                 </span>
@@ -774,7 +782,7 @@ export default function TransactionsPage() {
                                   : 'text-expense',
                               )}
                             >
-                              {signedAmt >= 0 ? '+' : ''}{signedAmt.toFixed(2)}
+                              {signedAmt >= 0 ? '+' : ''}{formatCurrency(signedAmt, tx.currency)}
                             </td>
                             <td className="px-3 py-3">
                               {tx.members && tx.members.length > 0 ? (

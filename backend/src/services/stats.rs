@@ -1,4 +1,5 @@
-use rust_decimal::Decimal;
+use chrono::{Months, NaiveDate};
+use rust_decimal::{prelude::ToPrimitive, Decimal};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -8,11 +9,25 @@ use crate::models::{
     Transaction, YearlyTrendItem,
 };
 
+pub(crate) fn date_range(
+    year: i32,
+    month: Option<u32>,
+) -> Result<(NaiveDate, NaiveDate), AppError> {
+    let start = NaiveDate::from_ymd_opt(year, month.unwrap_or(1), 1)
+        .ok_or_else(|| AppError::Validation("年份或月份无效".into()))?;
+    let end = start
+        .checked_add_months(Months::new(if month.is_some() { 1 } else { 12 }))
+        .ok_or_else(|| AppError::Validation("超出日期范围".into()))?;
+    Ok((start, end))
+}
+
 pub async fn monthly_trend(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
 ) -> Result<Vec<MonthlyTrendItem>, AppError> {
+    let (from, to) = date_range(year, None)?;
     tracing::debug!(family_id = %family_id, year = year, "svc::monthly_trend: querying");
     let rows = sqlx::query_as::<_, MonthlyTrendItem>(
         "SELECT
@@ -20,12 +35,14 @@ pub async fn monthly_trend(
              COALESCE(SUM(CASE WHEN type = 'income'  THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
          FROM transactions
-         WHERE family_id = $1 AND EXTRACT(YEAR FROM date)::int4 = $2
+         WHERE family_id = $1 AND date >= $2 AND date < $3 AND currency = $4
          GROUP BY EXTRACT(MONTH FROM date)
          ORDER BY month",
     )
     .bind(family_id)
-    .bind(year)
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     tracing::debug!(rows = rows.len(), "svc::monthly_trend: done");
@@ -36,20 +53,21 @@ pub async fn monthly_trend(
 pub async fn monthly_detail(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
     month: u32,
 ) -> Result<Vec<Transaction>, AppError> {
+    let (from, to) = date_range(year, Some(month))?;
     tracing::debug!(family_id = %family_id, year = year, month = month, "svc::monthly_detail: querying");
     let transactions = sqlx::query_as::<_, Transaction>(
         "SELECT * FROM transactions
-         WHERE family_id = $1
-           AND EXTRACT(YEAR FROM date)::int4 = $2
-           AND EXTRACT(MONTH FROM date)::int4 = $3
+         WHERE family_id = $1 AND date >= $2 AND date < $3 AND currency = $4
          ORDER BY date DESC, time DESC",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month as i32)
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     tracing::debug!(count = transactions.len(), "svc::monthly_detail: done");
@@ -60,10 +78,12 @@ pub async fn monthly_detail(
 pub async fn category_breakdown(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
     month: Option<u32>,
     txn_type: Option<&str>,
 ) -> Result<Vec<CategoryBreakdown>, AppError> {
+    let (from, to) = date_range(year, month)?;
     let effective_type = txn_type.unwrap_or("expense");
     tracing::debug!(
         family_id = %family_id,
@@ -82,16 +102,15 @@ pub async fn category_breakdown(
              0.0::float8 AS percentage
          FROM transactions t
          JOIN categories c ON t.category_id = c.id
-         WHERE t.family_id = $1
-           AND EXTRACT(YEAR FROM t.date)::int4 = $2
-           AND ($3::int4 IS NULL OR EXTRACT(MONTH FROM t.date)::int4 = $3)
-           AND t.type = $4
+         WHERE t.family_id = $1 AND t.date >= $2 AND t.date < $3 AND t.currency = $4
+           AND t.type = $5
          GROUP BY c.id, c.name, c.icon
          ORDER BY total DESC",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month.map(|m| m as i32))
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .bind(effective_type)
     .fetch_all(pool)
     .await?;
@@ -101,8 +120,7 @@ pub async fn category_breakdown(
     tracing::debug!(grand_total = %grand_total, "svc::category_breakdown: computing percentages");
     if !grand_total.is_zero() {
         for row in &mut rows {
-            let ratio = row.total.to_string().parse::<f64>().unwrap_or(0.0)
-                / grand_total.to_string().parse::<f64>().unwrap_or(1.0);
+            let ratio = (row.total / grand_total).to_f64().unwrap_or_default();
             row.percentage = (ratio * 10000.0).round() / 100.0;
         }
     }
@@ -113,10 +131,12 @@ pub async fn category_breakdown(
 pub async fn subcategory_breakdown(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
     month: Option<u32>,
     txn_type: Option<&str>,
 ) -> Result<Vec<crate::models::SubcategoryBreakdown>, AppError> {
+    let (from, to) = date_range(year, month)?;
     let effective_type = txn_type.unwrap_or("expense");
     let rows = sqlx::query_as::<_, crate::models::SubcategoryBreakdown>(
         "SELECT
@@ -128,16 +148,15 @@ pub async fn subcategory_breakdown(
          FROM transactions t
          JOIN categories c ON t.category_id = c.id
          LEFT JOIN subcategories s ON t.subcategory_id = s.id
-         WHERE t.family_id = $1
-           AND EXTRACT(YEAR FROM t.date)::int4 = $2
-           AND ($3::int4 IS NULL OR EXTRACT(MONTH FROM t.date)::int4 = $3)
-           AND t.type = $4
+         WHERE t.family_id = $1 AND t.date >= $2 AND t.date < $3 AND t.currency = $4
+           AND t.type = $5
          GROUP BY c.id, c.name, s.id, s.name
          ORDER BY total DESC",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month.map(|m| m as i32))
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .bind(effective_type)
     .fetch_all(pool)
     .await?;
@@ -147,10 +166,12 @@ pub async fn subcategory_breakdown(
 pub async fn member_breakdown(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
     month: Option<u32>,
     txn_type: Option<&str>,
 ) -> Result<Vec<MemberBreakdown>, AppError> {
+    let (from, to) = date_range(year, month)?;
     tracing::debug!(
         family_id = %family_id,
         year = year,
@@ -164,16 +185,15 @@ pub async fn member_breakdown(
              COALESCE(SUM(tm.share_amount), 0) AS total
          FROM transaction_members tm
          JOIN transactions t ON tm.transaction_id = t.id
-         WHERE t.family_id = $1
-           AND EXTRACT(YEAR FROM t.date)::int4 = $2
-           AND ($3::int4 IS NULL OR EXTRACT(MONTH FROM t.date)::int4 = $3)
-           AND ($4::text IS NULL OR t.type = $4)
+         WHERE t.family_id = $1 AND t.date >= $2 AND t.date < $3 AND t.currency = $4
+           AND ($5::text IS NULL OR t.type = $5)
          GROUP BY tm.member_name
          ORDER BY total DESC",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month.map(|m| m as i32))
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .bind(txn_type)
     .fetch_all(pool)
     .await?;
@@ -185,8 +205,10 @@ pub async fn member_breakdown(
 pub async fn social_summary(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
 ) -> Result<Vec<SocialSummary>, AppError> {
+    let (from, to) = date_range(year, None)?;
     tracing::debug!(family_id = %family_id, year = year, "svc::social_summary: querying from transactions");
     let rows = sqlx::query_as::<_, SocialSummary>(
         "SELECT
@@ -201,14 +223,15 @@ pub async fn social_summary(
          FROM transactions t
          JOIN categories c ON t.category_id = c.id
          JOIN transaction_members tm ON tm.transaction_id = t.id
-         WHERE t.family_id = $1
-           AND EXTRACT(YEAR FROM t.date)::int4 = $2
+         WHERE t.family_id = $1 AND t.date >= $2 AND t.date < $3 AND t.currency = $4
            AND c.name LIKE '%人情%'
          GROUP BY tm.member_name
          ORDER BY tm.member_name",
     )
     .bind(family_id)
-    .bind(year)
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     tracing::debug!(rows = rows.len(), "svc::social_summary: done");
@@ -219,9 +242,11 @@ pub async fn social_summary(
 pub async fn daily_trend(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
     month: u32,
 ) -> Result<Vec<DailyTrendItem>, AppError> {
+    let (from, to) = date_range(year, Some(month))?;
     tracing::debug!(family_id = %family_id, year = year, month = month, "svc::daily_trend: querying");
     let rows = sqlx::query_as::<_, DailyTrendItem>(
         "SELECT
@@ -229,15 +254,14 @@ pub async fn daily_trend(
              COALESCE(SUM(CASE WHEN type = 'income'  THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
          FROM transactions
-         WHERE family_id = $1
-           AND EXTRACT(YEAR FROM date)::int4 = $2
-           AND EXTRACT(MONTH FROM date)::int4 = $3
+         WHERE family_id = $1 AND date >= $2 AND date < $3 AND currency = $4
          GROUP BY EXTRACT(DAY FROM date)
          ORDER BY day",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month as i32)
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     tracing::debug!(rows = rows.len(), "svc::daily_trend: done");
@@ -248,21 +272,24 @@ pub async fn daily_trend(
 pub async fn daily_heatmap(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
     year: i32,
 ) -> Result<Vec<crate::models::DailyHeatmapItem>, AppError> {
+    let (from, to) = date_range(year, None)?;
     let rows = sqlx::query_as::<_, crate::models::DailyHeatmapItem>(
         "SELECT
              date,
              COALESCE(SUM(CASE WHEN type = 'income'  THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
          FROM transactions
-         WHERE family_id = $1
-           AND EXTRACT(YEAR FROM date)::int4 = $2
+         WHERE family_id = $1 AND date >= $2 AND date < $3 AND currency = $4
          GROUP BY date
          ORDER BY date",
     )
     .bind(family_id)
-    .bind(year)
+    .bind(from)
+    .bind(to)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -271,6 +298,7 @@ pub async fn daily_heatmap(
 pub async fn yearly_trend(
     pool: &PgPool,
     family_id: Uuid,
+    currency: &str,
 ) -> Result<Vec<YearlyTrendItem>, AppError> {
     tracing::debug!(family_id = %family_id, "svc::yearly_trend: querying");
     let rows = sqlx::query_as::<_, YearlyTrendItem>(
@@ -279,11 +307,12 @@ pub async fn yearly_trend(
              COALESCE(SUM(CASE WHEN type = 'income'  THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
          FROM transactions
-         WHERE family_id = $1
+         WHERE family_id = $1 AND currency = $2
          GROUP BY EXTRACT(YEAR FROM date)
          ORDER BY year",
     )
     .bind(family_id)
+    .bind(currency)
     .fetch_all(pool)
     .await?;
     tracing::debug!(rows = rows.len(), "svc::yearly_trend: done");

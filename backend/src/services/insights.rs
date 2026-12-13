@@ -40,18 +40,17 @@ async fn period_sum(
     year: i32,
     month: u32,
 ) -> Result<(Decimal, Decimal), AppError> {
+    let (from, to) = stats::date_range(year, Some(month))?;
     let row = sqlx::query_as::<_, PeriodSum>(
         "SELECT
              COALESCE(SUM(CASE WHEN type = 'income'  THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
          FROM transactions
-         WHERE family_id = $1
-           AND EXTRACT(YEAR FROM date)::int4 = $2
-           AND EXTRACT(MONTH FROM date)::int4 = $3",
+         WHERE family_id = $1 AND currency = 'CNY' AND date >= $2 AND date < $3",
     )
     .bind(family_id)
-    .bind(year)
-    .bind(month as i32)
+    .bind(from)
+    .bind(to)
     .fetch_one(pool)
     .await?;
     Ok((row.income, row.expense))
@@ -106,7 +105,9 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
     };
 
     // Top expense category this month.
-    let cats = stats::category_breakdown(pool, family_id, year, Some(month), Some("expense")).await?;
+    let cats =
+        stats::category_breakdown(pool, family_id, "CNY", year, Some(month), Some("expense"))
+            .await?;
     let top = cats.first();
     let top_category = top.map(|c| c.category_name.clone());
     let top_category_icon = top.map(|c| c.icon.clone());
@@ -144,7 +145,7 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
                 COALESCE(SUM(t.amount), 0) AS total
          FROM transactions t
          JOIN categories c ON t.category_id = c.id
-         WHERE t.family_id = $1 AND t.type = 'expense'
+         WHERE t.family_id = $1 AND t.type = 'expense' AND t.currency = 'CNY'
            AND t.date >= $2 AND t.date < $3
          GROUP BY c.name, c.icon, yr, mo",
     )

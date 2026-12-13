@@ -22,27 +22,25 @@ pub async fn create_family(
         return Err(AppError::Validation("家庭名称不能为空且不超过100字符".into()));
     }
 
+    let mut tx = pool.begin().await?;
     let family_id = Uuid::new_v4();
     let code = generate_invite_code();
 
-    sqlx::query(
-        "INSERT INTO families (id, name, invite_code, created_by) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(family_id)
-    .bind(&name)
-    .bind(&code)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO families (id, name, invite_code, created_by) VALUES ($1, $2, $3, $4)")
+        .bind(family_id)
+        .bind(&name)
+        .bind(&code)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
 
-    sqlx::query(
-        "INSERT INTO family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')",
-    )
-    .bind(family_id)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')")
+        .bind(family_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
 
+    tx.commit().await?;
     Ok(FamilyResponse {
         id: family_id,
         name,
@@ -286,15 +284,47 @@ pub async fn delete_family(
         return Err(AppError::BadRequest("不能删除默认家庭，请先切换默认家庭".into()));
     }
 
-    sqlx::query("DELETE FROM families WHERE id = $1")
+    // Never cascade through budgets, goals, reports or other people's memberships.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM families WHERE id = $1 FOR UPDATE")
         .bind(family_id)
-        .execute(pool)
+        .fetch_one(&mut *tx)
         .await?;
-
+    let has_data: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM family_members WHERE family_id = $1 AND user_id <> $2)
+          OR EXISTS(SELECT FROM budgets WHERE family_id = $1)
+          OR EXISTS(SELECT FROM savings_goals WHERE family_id = $1)
+          OR EXISTS(SELECT FROM ai_reports WHERE family_id = $1)",
+    )
+    .bind(family_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_data {
+        return Err(AppError::Conflict(
+            "家庭仍有其他成员或业务数据，无法删除".into(),
+        ));
+    }
+    let result = sqlx::query("DELETE FROM families WHERE id = $1")
+        .bind(family_id)
+        .execute(&mut *tx)
+        .await;
+    if let Err(sqlx::Error::Database(ref e)) = result {
+        if e.is_foreign_key_violation() {
+            return Err(AppError::Conflict(
+                "家庭仍有数据或被设为默认家庭，无法删除".into(),
+            ));
+        }
+    }
+    result?;
+    tx.commit().await?;
     Ok(())
 }
 
-pub async fn create_default_family(pool: &PgPool, user_id: Uuid) -> Result<Uuid, AppError> {
+pub async fn create_default_family(
+    pool: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> Result<Uuid, AppError> {
     let family_id = Uuid::new_v4();
     let code = generate_invite_code();
 
@@ -304,21 +334,19 @@ pub async fn create_default_family(pool: &PgPool, user_id: Uuid) -> Result<Uuid,
     .bind(family_id)
     .bind(&code)
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    sqlx::query(
-        "INSERT INTO family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')",
-    )
-    .bind(family_id)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')")
+        .bind(family_id)
+        .bind(user_id)
+        .execute(&mut *pool)
+        .await?;
 
     sqlx::query("UPDATE users SET default_family_id = $1 WHERE id = $2")
         .bind(family_id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
 
     Ok(family_id)

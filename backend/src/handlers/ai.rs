@@ -44,7 +44,7 @@ pub async fn upsert_config(
     auth: AuthUser,
     Json(req): Json<LlmConfigRequest>,
 ) -> Result<Json<LlmConfig>, AppError> {
-    tracing::debug!(user_id = %auth.family_id, ?req, "upsert_config: received request");
+    tracing::debug!(user_id = %auth.family_id, "upsert_config: received request");
     let configs = services::ai::get_llm_configs(&state.pool, auth.family_id).await?;
     let config = if let Some(existing) = configs.into_iter().find(|c| c.is_active) {
         tracing::debug!(config_id = %existing.id, "upsert_config: updating existing active config");
@@ -62,7 +62,7 @@ pub async fn create_config(
     auth: AuthUser,
     Json(req): Json<LlmConfigRequest>,
 ) -> Result<(StatusCode, Json<LlmConfig>), AppError> {
-    tracing::debug!(user_id = %auth.family_id, ?req, "create_config: received request");
+    tracing::debug!(user_id = %auth.family_id, "create_config: received request");
     let config = services::ai::create_llm_config(&state.pool, auth.user_id, auth.family_id, req).await?;
     tracing::info!(config_id = %config.id, model = %config.model_name, "create_config: created successfully");
     Ok((StatusCode::CREATED, Json(config)))
@@ -74,7 +74,7 @@ pub async fn update_config(
     Path(id): Path<Uuid>,
     Json(req): Json<LlmConfigRequest>,
 ) -> Result<Json<LlmConfig>, AppError> {
-    tracing::debug!(user_id = %auth.family_id, config_id = %id, ?req, "update_config: received request");
+    tracing::debug!(user_id = %auth.family_id, config_id = %id, "update_config: received request");
     let config =
         services::ai::update_llm_config(&state.pool, auth.family_id, id, req).await?;
     tracing::info!(config_id = %config.id, model = %config.model_name, "update_config: updated successfully");
@@ -110,7 +110,6 @@ pub async fn chat(
 ) -> Result<Sse<impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>, AppError>
 {
     tracing::debug!(user_id = %auth.family_id, message_len = req.message.len(), "chat: received request");
-    tracing::debug!(user_id = %auth.family_id, message = %req.message, "chat: message content");
     let stream = services::ai::chat_stream(
         &state.pool,
         auth.user_id,
@@ -259,7 +258,7 @@ pub async fn test_connection(
     _auth: AuthUser,
     Json(req): Json<TestConnectionRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    tracing::debug!(api_url = %req.api_url, model = %req.model_name, "test_connection: received request");
+    tracing::debug!(model = %req.model_name, "test_connection: received request");
     let result = services::ai::test_llm_connection(&req.api_url, req.api_key.as_deref(), &req.model_name).await;
     match result {
         Ok(reply) => {
@@ -267,7 +266,7 @@ pub async fn test_connection(
             Ok(Json(serde_json::json!({ "success": true, "reply": reply })))
         }
         Err(err) => {
-            tracing::warn!(model = %req.model_name, error = %err, "test_connection: failed");
+            tracing::warn!(model = %req.model_name, "test_connection: failed");
             Ok(Json(serde_json::json!({ "success": false, "error": err })))
         }
     }

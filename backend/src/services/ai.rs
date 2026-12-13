@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::models::{
-    AiReport, AiReportSummary, Category, ChatMessage, LlmConfig, LlmConfigRequest, Member,
-    OcrAvailability, OcrResult, SaveReportRequest, Subcategory,
+    AiReport, AiReportSummary, ChatMessage, LlmConfig, LlmConfigRequest, Member, OcrAvailability,
+    OcrResult, SaveReportRequest,
 };
 use crate::services::ai_tools::{self, ToolContext, ToolKind};
 use crate::services::{social_gift, stats};
@@ -39,10 +39,33 @@ pub async fn create_llm_config(
     family_id: Uuid,
     req: LlmConfigRequest,
 ) -> Result<LlmConfig, AppError> {
-    tracing::debug!(family_id = %family_id, provider = %req.provider, model = %req.model_name, "svc::create_llm_config: deactivating old configs");
-    sqlx::query("UPDATE llm_configs SET is_active = false WHERE family_id = $1")
+    let mut tx = pool.begin().await?;
+    let config = insert_active_config(&mut tx, user_id, family_id, &req).await?;
+    tx.commit().await?;
+    Ok(config)
+}
+
+async fn lock_config_family(
+    conn: &mut sqlx::PgConnection,
+    family_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("SELECT id FROM families WHERE id = $1 FOR UPDATE")
         .bind(family_id)
-        .execute(pool)
+        .fetch_one(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert_active_config(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    family_id: Uuid,
+    req: &LlmConfigRequest,
+) -> Result<LlmConfig, AppError> {
+    lock_config_family(conn, family_id).await?;
+    sqlx::query("UPDATE llm_configs SET is_active = false WHERE family_id = $1 AND is_active")
+        .bind(family_id)
+        .execute(&mut *conn)
         .await?;
 
     tracing::debug!("svc::create_llm_config: inserting new config");
@@ -58,7 +81,7 @@ pub async fn create_llm_config(
     .bind(&req.api_url)
     .bind(&req.api_key)
     .bind(&req.model_name)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     tracing::debug!(config_id = %config.id, "svc::create_llm_config: inserted");
 
@@ -100,26 +123,27 @@ pub async fn set_active_llm_config(
     family_id: Uuid,
     config_id: Uuid,
 ) -> Result<(), AppError> {
-    tracing::debug!(family_id = %family_id, config_id = %config_id, "svc::set_active_llm_config: deactivating all");
-    sqlx::query("UPDATE llm_configs SET is_active = false WHERE family_id = $1")
+    let mut tx = pool.begin().await?;
+    lock_config_family(&mut tx, family_id).await?;
+    sqlx::query("SELECT id FROM llm_configs WHERE id = $1 AND family_id = $2 FOR UPDATE")
+        .bind(config_id)
         .bind(family_id)
-        .execute(pool)
-        .await?;
-
-    tracing::debug!("svc::set_active_llm_config: activating target");
-    let result = sqlx::query(
-        "UPDATE llm_configs SET is_active = true WHERE id = $1 AND family_id = $2",
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("LLM config not found".into()))?;
+    sqlx::query(
+        "UPDATE llm_configs SET is_active = false WHERE family_id = $1 AND is_active AND id <> $2",
     )
-    .bind(config_id)
     .bind(family_id)
-    .execute(pool)
+    .bind(config_id)
+    .execute(&mut *tx)
     .await?;
-
-    tracing::debug!(rows_affected = result.rows_affected(), "svc::set_active_llm_config: done");
-    if result.rows_affected() == 0 {
-        return Err(AppError::NotFound("LLM config not found".to_string()));
-    }
-
+    sqlx::query("UPDATE llm_configs SET is_active = true WHERE id = $1 AND family_id = $2")
+        .bind(config_id)
+        .bind(family_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -578,8 +602,8 @@ fn spawn_persist(ctx: &ToolContext, base: DateTime<Utc>, seq: &mut i64, rows: Ve
             .bind(created_at)
             .execute(&pool)
             .await;
-            if let Err(e) = result {
-                tracing::warn!(error = %e, "agent loop: failed to persist chat row");
+            if result.is_err() {
+                tracing::warn!("agent loop: failed to persist chat row");
             }
         }
     });
@@ -745,7 +769,7 @@ pub async fn chat_stream(
             let response = match request.json(&request_body).send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::error!(error = %e, "agent loop: LLM request failed");
+                    tracing::error!("agent loop: LLM request failed");
                     yield Ok(Event::default().event("error").data(format!("LLM 请求失败: {}", describe_request_error(&e))));
                     break;
                 }
@@ -753,7 +777,7 @@ pub async fn chat_stream(
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
-                tracing::error!(%status, body = %body, "agent loop: LLM API error");
+                tracing::error!(%status, "agent loop: LLM API error");
                 yield Ok(Event::default().event("error").data(format!("LLM API 错误 ({}): {}", status.as_u16(), body)));
                 break;
             }
@@ -828,7 +852,7 @@ pub async fn chat_stream(
             }
 
             if let Some(err) = stream_error {
-                tracing::error!(error = %err, "agent loop: stream error");
+                tracing::error!("agent loop: stream error");
                 yield Ok(Event::default().event("error").data(err));
                 break;
             }
@@ -888,7 +912,7 @@ pub async fn chat_stream(
                     force_final = true;
                     DUPLICATE_WRITE_NOTE.to_string()
                 } else {
-                    tracing::debug!(tool = %call.name, args = %call.args, "agent loop: executing tool");
+                    tracing::debug!(tool = %call.name, "agent loop: executing tool");
                     let outcome = ai_tools::execute(&ctx, &call.name, &call.args).await;
                     if kind == ToolKind::Write {
                         let payload = match &outcome {
@@ -904,7 +928,7 @@ pub async fn chat_stream(
                     match outcome {
                         Ok(out) => out.for_model(),
                         Err(err) => {
-                            tracing::warn!(tool = %call.name, error = %err, "agent loop: tool failed");
+                            tracing::warn!(tool = %call.name, "agent loop: tool failed");
                             format!("Error: {err}")
                         }
                     }
@@ -996,11 +1020,13 @@ async fn build_report_context(
     if monthly {
         let m = month.unwrap_or(1);
         let exp_cats =
-            stats::category_breakdown(pool, family_id, year, Some(m), Some("expense")).await?;
+            stats::category_breakdown(pool, family_id, "CNY", year, Some(m), Some("expense"))
+                .await?;
         let inc_cats =
-            stats::category_breakdown(pool, family_id, year, Some(m), Some("income")).await?;
-        let members = stats::member_breakdown(pool, family_id, year, Some(m), None).await?;
-        let daily = stats::daily_trend(pool, family_id, year, m).await?;
+            stats::category_breakdown(pool, family_id, "CNY", year, Some(m), Some("income"))
+                .await?;
+        let members = stats::member_breakdown(pool, family_id, "CNY", year, Some(m), None).await?;
+        let daily = stats::daily_trend(pool, family_id, "CNY", year, m).await?;
 
         let total_exp: Decimal = exp_cats.iter().map(|c| c.total).sum();
         let total_inc: Decimal = inc_cats.iter().map(|c| c.total).sum();
@@ -1046,13 +1072,13 @@ async fn build_report_context(
             }
         }
     } else {
-        let trend = stats::monthly_trend(pool, family_id, year).await?;
+        let trend = stats::monthly_trend(pool, family_id, "CNY", year).await?;
         let exp_cats =
-            stats::category_breakdown(pool, family_id, year, None, Some("expense")).await?;
+            stats::category_breakdown(pool, family_id, "CNY", year, None, Some("expense")).await?;
         let inc_cats =
-            stats::category_breakdown(pool, family_id, year, None, Some("income")).await?;
-        let members = stats::member_breakdown(pool, family_id, year, None, None).await?;
-        let social = stats::social_summary(pool, family_id, year).await?;
+            stats::category_breakdown(pool, family_id, "CNY", year, None, Some("income")).await?;
+        let members = stats::member_breakdown(pool, family_id, "CNY", year, None, None).await?;
+        let social = stats::social_summary(pool, family_id, "CNY", year).await?;
 
         let total_exp: Decimal = exp_cats.iter().map(|c| c.total).sum();
         let total_inc: Decimal = inc_cats.iter().map(|c| c.total).sum();
@@ -1129,7 +1155,12 @@ pub async fn report_stream(
         AppError::BadRequest("No active LLM configuration. Please configure one first.".to_string())
     })?;
 
-    let monthly = period != "yearly";
+    if !matches!(period.as_str(), "monthly" | "yearly")
+        || (period == "monthly" && !matches!(month, Some(1..=12)))
+    {
+        return Err(AppError::Validation("报告周期或月份无效".into()));
+    }
+    let monthly = period == "monthly";
     let context = build_report_context(pool, family_id, monthly, year, month).await?;
 
     let period_label = if monthly {
@@ -1149,7 +1180,9 @@ pub async fn report_stream(
          - 直接输出报告正文，不要寒暄开场白"
     );
 
-    let user_content = format!("以下是「{period_label}」的账目数据：\n\n{context}");
+    let user_content = format!(
+        "以下是「{period_label}」的人民币账目数据（只含 CNY，请在报告里注明）：\n\n{context}"
+    );
 
     let api_key = llm_config.api_key.unwrap_or_default();
     let api_url = llm_config.api_url.clone();
@@ -1304,30 +1337,9 @@ pub async fn ocr_extract(
         AppError::BadRequest("未配置 AI 模型，请先在设置中配置".to_string())
     })?;
 
-    // Build the available category list so the model can classify accurately.
-    let categories = sqlx::query_as::<_, Category>(
-        "SELECT * FROM categories WHERE user_id IS NULL OR family_id = $1 ORDER BY type, sort_order",
-    )
-    .bind(family_id)
-    .fetch_all(pool)
-    .await?;
-    let subcategories = sqlx::query_as::<_, Subcategory>(
-        "SELECT s.* FROM subcategories s
-         JOIN categories c ON s.category_id = c.id
-         WHERE c.user_id IS NULL OR c.family_id = $1
-         ORDER BY s.sort_order",
-    )
-    .bind(family_id)
-    .fetch_all(pool)
-    .await?;
-
-    let mut category_list = String::new();
-    for cat in &categories {
-        category_list.push_str(&format!("- {} ({})\n", cat.name, cat.r#type));
-        for sub in subcategories.iter().filter(|s| s.category_id == cat.id) {
-            category_list.push_str(&format!("  - {}\n", sub.name));
-        }
-    }
+    let category_list = ai_tools::CategoryTree::load(pool, family_id)
+        .await?
+        .prompt_listing();
 
     let today = Local::now().format("%Y-%m-%d").to_string();
     let instruction = format!(
@@ -1379,15 +1391,13 @@ pub async fn ocr_extract(
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| AppError::Internal(format!("调用视觉模型失败: {e}")))?;
+        .map_err(|e| AppError::Internal(describe_request_error(&e)))?;
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
         return Err(AppError::BadRequest(format!(
-            "视觉模型返回错误 ({}): {}",
-            status.as_u16(),
-            body
+            "视觉模型返回错误 ({})",
+            status.as_u16()
         )));
     }
 
@@ -1432,52 +1442,24 @@ pub async fn save_report(
         return Err(AppError::BadRequest("报告内容为空".to_string()));
     }
     let month = if req.period == "monthly" {
-        req.month
+        Some(
+            req.month
+                .filter(|m| (1..=12).contains(m))
+                .ok_or_else(|| AppError::Validation("月报须指定 1 至 12 月".into()))?,
+        )
     } else {
         None
     };
-
-    let existing: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM ai_reports
-         WHERE family_id = $1 AND period = $2 AND year = $3
-           AND month IS NOT DISTINCT FROM $4",
+    let report = sqlx::query_as::<_, AiReport>(
+        "INSERT INTO ai_reports (id, family_id, user_id, period, year, month, content, model_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (family_id, period, year, (COALESCE(month, 0)))
+         DO UPDATE SET content = EXCLUDED.content, model_name = EXCLUDED.model_name, updated_at = now()
+         RETURNING id, period, year, month, content, model_name, created_at, updated_at",
     )
-    .bind(family_id)
-    .bind(&req.period)
-    .bind(req.year)
-    .bind(month)
-    .fetch_optional(pool)
-    .await?;
-
-    let report = if let Some(id) = existing {
-        sqlx::query_as::<_, AiReport>(
-            "UPDATE ai_reports
-             SET content = $1, model_name = $2, updated_at = now()
-             WHERE id = $3
-             RETURNING id, period, year, month, content, model_name, created_at, updated_at",
-        )
-        .bind(&req.content)
-        .bind(&req.model_name)
-        .bind(id)
-        .fetch_one(pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, AiReport>(
-            "INSERT INTO ai_reports (id, family_id, user_id, period, year, month, content, model_name)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, period, year, month, content, model_name, created_at, updated_at",
-        )
-        .bind(Uuid::new_v4())
-        .bind(family_id)
-        .bind(user_id)
-        .bind(&req.period)
-        .bind(req.year)
-        .bind(month)
-        .bind(&req.content)
-        .bind(&req.model_name)
-        .fetch_one(pool)
-        .await?
-    };
+    .bind(Uuid::new_v4()).bind(family_id).bind(user_id).bind(&req.period)
+    .bind(req.year).bind(month).bind(&req.content).bind(&req.model_name)
+    .fetch_one(pool).await?;
 
     Ok(report)
 }

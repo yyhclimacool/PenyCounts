@@ -36,7 +36,8 @@ pub async fn register(
         return Err(AppError::BadRequest("该用户名已被注册".to_string()));
     }
 
-    let password_hash = hash_password(&req.password)?;
+    let password_hash = password_task(move || hash_password(&req.password)).await?;
+    let mut tx = pool.begin().await?;
     let user_id = Uuid::new_v4();
     let now = Utc::now();
 
@@ -50,18 +51,19 @@ pub async fn register(
     .bind(&username)
     .bind(now)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    crate::services::family::create_default_family(pool, user_id).await?;
+    crate::services::family::create_default_family(&mut tx, user_id).await?;
 
     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
 
     let token = generate_jwt(config, user.id)?;
 
+    tx.commit().await?;
     Ok(AuthResponse {
         token,
         user: UserResponse::from_user(&user),
@@ -81,7 +83,8 @@ pub async fn login(
         .await?
         .ok_or_else(|| AppError::Unauthorized("用户名或密码错误".to_string()))?;
 
-    verify_password(&req.password, &user.password_hash)?;
+    let hash = user.password_hash.clone();
+    password_task(move || verify_password(&req.password, &hash)).await?;
 
     let token = generate_jwt(config, user.id)?;
 
@@ -111,13 +114,18 @@ pub async fn update_profile(
         .await?;
 
     // If changing password, verify current password
-    let new_hash = if let Some(new_pw) = &req.new_password {
+    let new_hash = if let Some(new_pw) = req.new_password {
         if new_pw.len() < 4 {
             return Err(AppError::Validation("新密码至少4个字符".to_string()));
         }
-        let current_pw = req.current_password.as_deref().unwrap_or("");
-        verify_password(current_pw, &user.password_hash)?;
-        Some(hash_password(new_pw)?)
+        let hash = user.password_hash.clone();
+        Some(
+            password_task(move || {
+                verify_password(req.current_password.as_deref().unwrap_or_default(), &hash)?;
+                hash_password(&new_pw)
+            })
+            .await?,
+        )
     } else {
         None
     };
@@ -196,6 +204,23 @@ pub async fn update_profile(
         token,
         user: UserResponse::from_user(&updated_user),
     })
+}
+
+// Bound Argon2 memory use as well as time spent off the async workers.
+async fn password_task<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("密码服务不可用".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    })
+    .await
+    .map_err(|_| AppError::Internal("密码处理失败".into()))?
 }
 
 fn hash_password(password: &str) -> Result<String, AppError> {

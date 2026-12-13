@@ -10,6 +10,9 @@ pub enum AppError {
     BadRequest(String),
 
     #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
     Unauthorized(String),
 
     #[error("{0}")]
@@ -28,6 +31,7 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
@@ -51,7 +55,9 @@ impl IntoResponse for AppError {
 
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
-        tracing::error!("Database error: {:?}", err);
+        // PostgreSQL error details may contain the complete rejected row.
+        let code = err.as_database_error().and_then(|e| e.code());
+        tracing::error!(?code, "Database error");
         AppError::Internal("Database error".to_string())
     }
 }

@@ -8,8 +8,8 @@ use crate::errors::AppError;
 use crate::middleware::AuthUser;
 use crate::models::{
     CategoryBreakdown, DailyHeatmapItem, DailyTrendItem, MemberBreakdown, MonthlyTrendItem,
-    SocialSummary, StatsBreakdownQuery, StatsMemberQuery, StatsYearMonthQuery, StatsYearQuery,
-    SubcategoryBreakdown, Transaction, YearlyTrendItem,
+    SocialSummary, StatsBreakdownQuery, StatsCurrencyQuery, StatsMemberQuery, StatsYearMonthQuery,
+    StatsYearQuery, SubcategoryBreakdown, Transaction, YearlyTrendItem,
 };
 use crate::services;
 
@@ -19,8 +19,13 @@ pub async fn monthly_trend(
     Query(query): Query<StatsYearQuery>,
 ) -> Result<Json<Vec<MonthlyTrendItem>>, AppError> {
     tracing::debug!(user_id = %auth.family_id, year = query.year, "monthly_trend: received request");
-    let data =
-        services::stats::monthly_trend(&state.pool, auth.family_id, query.year).await?;
+    let data = services::stats::monthly_trend(
+        &state.pool,
+        auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
+        query.year,
+    )
+    .await?;
     tracing::debug!(user_id = %auth.family_id, rows = data.len(), "monthly_trend: returning data");
     Ok(Json(data))
 }
@@ -34,6 +39,7 @@ pub async fn monthly_detail(
     let data = services::stats::monthly_detail(
         &state.pool,
         auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
         query.year,
         query.month,
     )
@@ -57,6 +63,7 @@ pub async fn category_breakdown(
     let data = services::stats::category_breakdown(
         &state.pool,
         auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
         query.year,
         query.month,
         query.r#type.as_deref(),
@@ -74,6 +81,7 @@ pub async fn subcategory_breakdown(
     let data = services::stats::subcategory_breakdown(
         &state.pool,
         auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
         query.year,
         query.month,
         query.r#type.as_deref(),
@@ -97,6 +105,7 @@ pub async fn member_breakdown(
     let data = services::stats::member_breakdown(
         &state.pool,
         auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
         query.year,
         query.month,
         query.r#type.as_deref(),
@@ -112,8 +121,13 @@ pub async fn social_summary(
     Query(query): Query<StatsYearQuery>,
 ) -> Result<Json<Vec<SocialSummary>>, AppError> {
     tracing::debug!(user_id = %auth.family_id, year = query.year, "social_summary: received request");
-    let data =
-        services::stats::social_summary(&state.pool, auth.family_id, query.year).await?;
+    let data = services::stats::social_summary(
+        &state.pool,
+        auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
+        query.year,
+    )
+    .await?;
     tracing::debug!(user_id = %auth.family_id, rows = data.len(), "social_summary: returning data");
     Ok(Json(data))
 }
@@ -127,6 +141,7 @@ pub async fn daily_trend(
     let data = services::stats::daily_trend(
         &state.pool,
         auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
         query.year,
         query.month,
     )
@@ -140,16 +155,28 @@ pub async fn daily_heatmap(
     auth: AuthUser,
     Query(query): Query<StatsYearQuery>,
 ) -> Result<Json<Vec<DailyHeatmapItem>>, AppError> {
-    let data = services::stats::daily_heatmap(&state.pool, auth.family_id, query.year).await?;
+    let data = services::stats::daily_heatmap(
+        &state.pool,
+        auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
+        query.year,
+    )
+    .await?;
     Ok(Json(data))
 }
 
 pub async fn yearly_trend(
     State(state): State<AppState>,
     auth: AuthUser,
+    Query(query): Query<StatsCurrencyQuery>,
 ) -> Result<Json<Vec<YearlyTrendItem>>, AppError> {
     tracing::debug!(user_id = %auth.family_id, "yearly_trend: received request");
-    let data = services::stats::yearly_trend(&state.pool, auth.family_id).await?;
+    let data = services::stats::yearly_trend(
+        &state.pool,
+        auth.family_id,
+        query.currency.as_deref().unwrap_or("CNY"),
+    )
+    .await?;
     tracing::debug!(user_id = %auth.family_id, rows = data.len(), "yearly_trend: returning data");
     Ok(Json(data))
 }

@@ -2,6 +2,7 @@ import type { PaginatedResponse, Transaction } from '@/types';
 import { api } from './api';
 
 export interface TransactionListFilters {
+  currency?: string;
   type?: 'income' | 'expense';
   category_id?: string;
   subcategory_id?: string;
@@ -84,7 +85,7 @@ export async function importCsv(content: string): Promise<ImportResult> {
 export async function exportCsv(filters: Record<string, unknown> = {}): Promise<void> {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) {
-    if (value != null && value !== '' && value !== 'all') {
+    if (value != null && value !== '') {
       params.set(key, String(value));
     }
   }

@@ -1,3 +1,4 @@
+import { CurrencySelect } from '@/components/CurrencySelect';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import dayjs from 'dayjs';
 import {
@@ -105,6 +106,7 @@ export default function SocialGiftsPage() {
   const [filterType, setFilterType] = useState<string>('all');
   const [searchText, setSearchText] = useState('');
 
+  const [summaryCurrency, setSummaryCurrency] = useState('CNY');
   const [summaryData, setSummaryData] = useState<SocialSummary[]>([]);
 
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -140,12 +142,14 @@ export default function SocialGiftsPage() {
   }, [fetchGifts]);
 
   useEffect(() => {
-    const year = dayjs().year();
+    let cancelled = false;
+    setSummaryData([]);
     statsService
-      .socialSummary({ year })
-      .then(setSummaryData)
-      .catch(() => {});
-  }, [socialGiftsRev]);
+      .socialSummary({ year: dayjs().year(), currency: summaryCurrency })
+      .then((rows) => { if (!cancelled) setSummaryData(rows); })
+      .catch(() => { if (!cancelled) addToast({ title: '加载人情汇总失败', variant: 'destructive' }); });
+    return () => { cancelled = true; };
+  }, [socialGiftsRev, summaryCurrency, addToast]);
 
   const { totalGiven, totalReceived, netBalance } = useMemo(() => {
     let given = 0;
@@ -236,8 +240,6 @@ export default function SocialGiftsPage() {
 
       setDialogOpen(false);
       fetchGifts();
-      const year = dayjs().year();
-      statsService.socialSummary({ year }).then(setSummaryData);
       useDataStore.getState().invalidateSocialGifts();
       // New gifts and edits to linked ones write the ledger too.
       if (!editingGift || editingGift.transaction_id) {
@@ -260,8 +262,6 @@ export default function SocialGiftsPage() {
       setDeleteDialogOpen(false);
       setDeletingId(null);
       fetchGifts();
-      const year = dayjs().year();
-      statsService.socialSummary({ year }).then(setSummaryData);
       useDataStore.getState().invalidateSocialGifts();
       if (deletingGift?.transaction_id) {
         useDataStore.getState().invalidateTransactions();
@@ -285,7 +285,10 @@ export default function SocialGiftsPage() {
         </Button>
       </div>
 
-      {/* Summary Cards */}
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-medium">年度汇总</h2>
+        <CurrencySelect value={summaryCurrency} onChange={setSummaryCurrency} />
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <Card>
           <CardContent className="p-5">
@@ -298,7 +301,7 @@ export default function SocialGiftsPage() {
               </span>
             </div>
             <p className="text-2xl font-bold text-expense">
-              {formatCurrency(totalGiven, 'CNY')}
+              {formatCurrency(totalGiven, summaryCurrency)}
             </p>
           </CardContent>
         </Card>
@@ -313,7 +316,7 @@ export default function SocialGiftsPage() {
               </span>
             </div>
             <p className="text-2xl font-bold text-income">
-              {formatCurrency(totalReceived, 'CNY')}
+              {formatCurrency(totalReceived, summaryCurrency)}
             </p>
           </CardContent>
         </Card>
@@ -332,7 +335,7 @@ export default function SocialGiftsPage() {
               )}
             >
               {netBalance >= 0 ? '+' : ''}
-              {formatCurrency(netBalance, 'CNY')}
+              {formatCurrency(netBalance, summaryCurrency)}
             </p>
           </CardContent>
         </Card>

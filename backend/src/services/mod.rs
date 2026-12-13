@@ -11,3 +11,6 @@ pub mod settings;
 pub mod social_gift;
 pub mod stats;
 pub mod transaction;
+
+#[cfg(test)]
+mod ledger_tests;

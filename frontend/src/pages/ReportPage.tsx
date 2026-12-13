@@ -293,7 +293,7 @@ export default function ReportPage() {
           AI 财务报告
         </h1>
         <p className="text-sm text-muted-foreground">
-          让 AI 帮你解读收支数据，生成可分享的财务分析报告。
+          根据人民币（CNY）收支生成可分享的财务分析报告。
         </p>
       </div>
 

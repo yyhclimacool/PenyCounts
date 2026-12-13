@@ -20,6 +20,7 @@ interface TransactionListDialogProps {
   title: string;
   startDate?: string;
   endDate?: string;
+  currency: string;
   categoryId?: string;
   type?: 'income' | 'expense';
   memberName?: string;
@@ -34,6 +35,7 @@ export function TransactionListDialog({
   startDate,
   endDate,
   categoryId,
+  currency,
   type,
   memberName,
   categoryNameContains,
@@ -53,6 +55,7 @@ export function TransactionListDialog({
         ...(categoryId && { category_id: categoryId }),
         ...(type && { type }),
         ...(memberName && { member_name: memberName }),
+        currency,
         per_page: 100,
       }),
       categoriesService.getAll(),
@@ -67,7 +70,7 @@ export function TransactionListDialog({
         setTotal(0);
       })
       .finally(() => setLoading(false));
-  }, [open, startDate, endDate, categoryId, type, memberName]);
+  }, [open, startDate, endDate, categoryId, currency, type, memberName]);
 
   const enrichedTransactions = useMemo(() => {
     const catMap = new Map(categories.map((c) => [c.id, c]));

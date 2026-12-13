@@ -1,3 +1,4 @@
+import { CurrencySelect } from '@/components/CurrencySelect';
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import dayjs from 'dayjs';
 import ReactECharts from 'echarts-for-react';
@@ -80,14 +81,14 @@ function daysInMonth(year: number, month: number): number {
   return new Date(year, month, 0).getDate();
 }
 
-function tooltipFormatter(params: any): string {
+function tooltipFormatter(params: any, currency: string): string {
   const items = Array.isArray(params) ? params : [params];
   let html = '';
   if (items[0]?.axisValue != null) {
     html += `<div style="font-weight:500;margin-bottom:4px">${items[0].axisValue}</div>`;
   }
   items.forEach((item: any) => {
-    html += `<div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color}"></span><span style="color:#6b7280">${item.seriesName}:</span><span style="font-weight:500">${formatCurrency(item.value, 'CNY')}</span></div>`;
+    html += `<div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color}"></span><span style="color:#6b7280">${item.seriesName}:</span><span style="font-weight:500">${formatCurrency(item.value, currency)}</span></div>`;
   });
   return html;
 }
@@ -236,6 +237,7 @@ function TypeToggle({
 const TYPE_LABEL = { expense: '支出', income: '收入' } as const;
 
 function MonthlyDrilldownChart({
+  currency,
   year,
   type,
   data,
@@ -243,6 +245,7 @@ function MonthlyDrilldownChart({
 }: {
   year: number;
   type: 'expense' | 'income';
+  currency: string;
   data: MonthlyTrend[];
   onDayClick: (date: string, title: string) => void;
 }) {
@@ -287,7 +290,7 @@ function MonthlyDrilldownChart({
             const p = items[0];
             const raw = p?.value;
             const v = Array.isArray(raw) ? raw[1] : raw;
-            return `<div style="font-weight:500;margin-bottom:4px">${p?.axisValue}</div><div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color}"></span><span style="color:#6b7280">${label}:</span><span style="font-weight:500">${formatCurrency(v ?? 0, 'CNY')}</span></div>`;
+            return `<div style="font-weight:500;margin-bottom:4px">${p?.axisValue}</div><div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color}"></span><span style="color:#6b7280">${label}:</span><span style="font-weight:500">${formatCurrency(v ?? 0, currency)}</span></div>`;
           },
         },
         grid: { left: 52, right: 16, top: 16, bottom: 28 },
@@ -328,7 +331,7 @@ function MonthlyDrilldownChart({
         ],
       };
     },
-    [color, label],
+    [color, label, currency],
   );
 
   const rootCategories = useMemo(() => MONTHS.map((m) => `${m}月`), []);
@@ -367,7 +370,7 @@ function MonthlyDrilldownChart({
   const goToMonth = useCallback(
     async (m: number) => {
       const daily = await statsService
-        .dailyTrend({ year, month: m })
+        .dailyTrend({ currency, year, month: m })
         .catch(() => [] as DailyTrend[]);
       const days = daysInMonth(year, m);
       const categories = Array.from({ length: days }, (_, i) => `${i + 1}日`);
@@ -377,7 +380,7 @@ function MonthlyDrilldownChart({
       });
       setDrill({ month: m, categories, values });
     },
-    [year, type],
+    [year, type, currency],
   );
 
   const goBack = useCallback(() => setDrill(null), []);
@@ -439,7 +442,7 @@ function MonthlyDrilldownChart({
 /*  Tab 1 — Overview / Summary Analysis                                */
 /* ================================================================== */
 
-function OverviewTab({ year }: { year: number }) {
+function OverviewTab({ year, currency }: { year: number; currency: string }) {
   const transactionsRev = useDataStore((s) => s.transactionsRev);
 
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
@@ -458,31 +461,31 @@ function OverviewTab({ year }: { year: number }) {
   useEffect(() => {
     let cancelled = false;
     statsService
-      .dailyHeatmap({ year })
+      .dailyHeatmap({ currency, year })
       .then((d) => !cancelled && setHeatmapData(d))
       .catch(() => !cancelled && setHeatmapData([]));
     return () => { cancelled = true; };
-  }, [year, transactionsRev]);
+  }, [year, transactionsRev, currency]);
 
   useEffect(() => {
     let cancelled = false;
     setMonthlyLoading(true);
     statsService
-      .monthlyTrend({ year })
+      .monthlyTrend({ currency, year })
       .then((d) => !cancelled && setMonthlyData(d))
       .catch(() => !cancelled && setMonthlyData([]))
       .finally(() => !cancelled && setMonthlyLoading(false));
     return () => { cancelled = true; };
-  }, [year, transactionsRev]);
+  }, [year, transactionsRev, currency]);
 
   useEffect(() => {
     let cancelled = false;
     statsService
-      .yearlyTrend()
+      .yearlyTrend(currency)
       .then((d) => !cancelled && setYearlyData(d))
       .catch(() => !cancelled && setYearlyData([]));
     return () => { cancelled = true; };
-  }, [transactionsRev]);
+  }, [transactionsRev, currency]);
 
   // --- Year overview (independent of viewType) ---
   const currentYearData = yearlyData.find((y) => y.year === year);
@@ -519,7 +522,7 @@ function OverviewTab({ year }: { year: number }) {
       tooltip: {
         formatter: (params: any) => {
           const val = params.value?.[1] ?? 0;
-          return `${params.value?.[0]}<br/>${label}: ${formatCurrency(val, 'CNY')}`;
+          return `${params.value?.[0]}<br/>${label}: ${formatCurrency(val, currency)}`;
         },
       },
       visualMap: {
@@ -549,7 +552,7 @@ function OverviewTab({ year }: { year: number }) {
         data: heatmapChartData,
       },
     };
-  }, [heatmapChartData, heatmapMax, heatmapType, year]);
+  }, [heatmapChartData, heatmapMax, heatmapType, year, currency]);
 
   const gaugeOption = useMemo((): echarts.EChartsCoreOption => ({
     series: [{
@@ -623,7 +626,7 @@ function OverviewTab({ year }: { year: number }) {
               <span className="text-xs text-muted-foreground">年度收入</span>
             </div>
             <p className="text-2xl font-bold text-income tracking-tight tabular-nums">
-              <CountUpCurrency value={yearIncome} />
+              <CountUpCurrency currency={currency} value={yearIncome} />
             </p>
           </CardContent>
         </Card>
@@ -637,7 +640,7 @@ function OverviewTab({ year }: { year: number }) {
               <span className="text-xs text-muted-foreground">年度支出</span>
             </div>
             <p className="text-2xl font-bold text-expense tracking-tight tabular-nums">
-              <CountUpCurrency value={yearExpense} />
+              <CountUpCurrency currency={currency} value={yearExpense} />
             </p>
           </CardContent>
         </Card>
@@ -654,7 +657,7 @@ function OverviewTab({ year }: { year: number }) {
               'text-2xl font-bold tracking-tight tabular-nums',
               yearNet >= 0 ? 'text-primary' : 'text-expense',
             )}>
-              <CountUpCurrency value={yearNet} signed />
+              <CountUpCurrency currency={currency} value={yearNet} signed />
             </p>
           </CardContent>
         </Card>
@@ -693,6 +696,7 @@ function OverviewTab({ year }: { year: number }) {
         </div>
       ) : (
         <MonthlyDrilldownChart
+          currency={currency}
           year={year}
           type={viewType}
           data={monthlyData}
@@ -764,6 +768,7 @@ function OverviewTab({ year }: { year: number }) {
 
       {clickedRange && (
         <TransactionListDialog
+          currency={currency}
           open={!!clickedRange}
           onOpenChange={(open) => { if (!open) setClickedRange(null); }}
           title={clickedRange.title}
@@ -774,6 +779,7 @@ function OverviewTab({ year }: { year: number }) {
 
       {clickedDate && (
         <TransactionListDialog
+          currency={currency}
           open={!!clickedDate}
           onOpenChange={(open) => { if (!open) setClickedDate(null); }}
           title={`${dayjs(clickedDate).format('M月D日')} 交易记录`}
@@ -789,7 +795,7 @@ function OverviewTab({ year }: { year: number }) {
 /*  Tab 2 — Category Breakdown                                         */
 /* ================================================================== */
 
-function CategoryBreakdownTab({ year }: { year: number }) {
+function CategoryBreakdownTab({ year, currency }: { year: number; currency: string }) {
   const [month, setMonth] = useState('all');
   const [type, setType] = useState<'expense' | 'income'>('expense');
   const [data, setData] = useState<CategoryBreakdown[]>([]);
@@ -800,7 +806,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    const params = { year, type, ...(month !== 'all' && { month: Number(month) }) };
+    const params = { currency, year, type, ...(month !== 'all' && { month: Number(month) }) };
     Promise.all([
       statsService.categoryBreakdown(params),
       statsService.subcategoryBreakdown(params),
@@ -814,7 +820,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
       .catch(() => { if (!cancelled) { setData([]); setSubData([]); } })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [year, month, type, transactionsRev]);
+  }, [year, month, type, transactionsRev, currency]);
 
   const [clickedCategory, setClickedCategory] = useState<{ id: string; name: string } | null>(null);
 
@@ -874,7 +880,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
     tooltip: {
       trigger: 'axis',
       ...TOOLTIP_STYLE,
-      formatter: tooltipFormatter,
+      formatter: (params: unknown) => tooltipFormatter(params, currency),
     },
     grid: { left: 110, right: 80, top: 8, bottom: 8 },
     xAxis: {
@@ -913,7 +919,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
         },
       },
     ],
-  }), [barData]);
+  }), [barData, currency]);
 
   const sankeyOption = useMemo((): echarts.EChartsCoreOption => {
     const typeLabel = type === 'expense' ? '总支出' : '总收入';
@@ -964,9 +970,9 @@ function CategoryBreakdownTab({ year }: { year: number }) {
         triggerOn: 'mousemove',
         formatter: (params: any) => {
           if (params.dataType === 'edge') {
-            return `${params.data.source} → ${params.data.target}<br/>金额: ${formatCurrency(params.data.value, 'CNY')}`;
+            return `${params.data.source} → ${params.data.target}<br/>金额: ${formatCurrency(params.data.value, currency)}`;
           }
-          return `${params.name}<br/>金额: ${formatCurrency(params.value, 'CNY')}`;
+          return `${params.name}<br/>金额: ${formatCurrency(params.value, currency)}`;
         },
       },
       series: [
@@ -996,7 +1002,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
         },
       ],
     };
-  }, [sorted, subData, type]);
+  }, [sorted, subData, type, currency]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -1089,6 +1095,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
 
       {clickedCategory && (
         <TransactionListDialog
+          currency={currency}
           open={!!clickedCategory}
           onOpenChange={(open) => { if (!open) setClickedCategory(null); }}
           title={`${clickedCategory.name} · ${year}年${month !== 'all' ? `${month}月` : ''}`}
@@ -1106,7 +1113,7 @@ function CategoryBreakdownTab({ year }: { year: number }) {
 /*  Tab 3 — Member Analysis                                            */
 /* ================================================================== */
 
-function MemberAnalysisTab({ year }: { year: number }) {
+function MemberAnalysisTab({ year, currency }: { year: number; currency: string }) {
   const [month, setMonth] = useState('all');
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
   const [data, setData] = useState<MemberBreakdown[]>([]);
@@ -1118,6 +1125,7 @@ function MemberAnalysisTab({ year }: { year: number }) {
     setLoading(true);
     statsService
       .memberBreakdown({
+        currency,
         year,
         ...(month !== 'all' && { month: Number(month) }),
         type: viewType,
@@ -1126,7 +1134,7 @@ function MemberAnalysisTab({ year }: { year: number }) {
       .catch(() => !cancelled && setData([]))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
-  }, [year, month, viewType, transactionsRev]);
+  }, [year, month, viewType, transactionsRev, currency]);
 
   const sorted = [...data].sort(
     (a, b) => parseFloat(b.total) - parseFloat(a.total),
@@ -1157,7 +1165,7 @@ function MemberAnalysisTab({ year }: { year: number }) {
       tooltip: {
         trigger: 'axis',
         ...TOOLTIP_STYLE,
-        formatter: tooltipFormatter,
+        formatter: (params: unknown) => tooltipFormatter(params, currency),
       },
       grid: { left: 80, right: 140, top: 8, bottom: 8 },
       xAxis: {
@@ -1196,13 +1204,13 @@ function MemberAnalysisTab({ year }: { year: number }) {
               const idx = barData.length - 1 - params.dataIndex;
               const d = barData[idx];
               if (!d) return '';
-              return `${formatCurrency(d.total, 'CNY')} (${d.percentage.toFixed(1)}%)`;
+              return `${formatCurrency(d.total, currency)} (${d.percentage.toFixed(1)}%)`;
             },
           },
         },
       ],
     };
-  }, [barData, barColor, viewType]);
+  }, [barData, barColor, viewType, currency]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -1234,7 +1242,7 @@ function MemberAnalysisTab({ year }: { year: number }) {
 /*  Tab 4 — Social Gifts Analysis                                      */
 /* ================================================================== */
 
-function SocialGiftsTab({ year }: { year: number }) {
+function SocialGiftsTab({ year, currency }: { year: number; currency: string }) {
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
   const [data, setData] = useState<SocialSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1267,12 +1275,12 @@ function SocialGiftsTab({ year }: { year: number }) {
     let cancelled = false;
     setLoading(true);
     statsService
-      .socialSummary({ year })
+      .socialSummary({ currency, year })
       .then((d) => !cancelled && setData(d))
       .catch(() => !cancelled && setData([]))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
-  }, [year, transactionsRev, socialGiftsRev]);
+  }, [year, transactionsRev, socialGiftsRev, currency]);
 
   const showGiven = viewType === 'expense';
 
@@ -1334,7 +1342,7 @@ function SocialGiftsTab({ year }: { year: number }) {
           const p = items[0];
           const raw = p?.value;
           const v = Array.isArray(raw) ? raw[1] : raw;
-          return `<div style="font-weight:500;margin-bottom:4px">${p?.axisValue}</div><div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color}"></span><span style="color:#6b7280">${label}:</span><span style="font-weight:500">${formatCurrency(v ?? 0, 'CNY')}</span></div>`;
+          return `<div style="font-weight:500;margin-bottom:4px">${p?.axisValue}</div><div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${color}"></span><span style="color:#6b7280">${label}:</span><span style="font-weight:500">${formatCurrency(v ?? 0, currency)}</span></div>`;
         },
       },
       grid: { left: 52, right: 16, top: 16, bottom: chartData.length > 6 ? 56 : 28 },
@@ -1374,7 +1382,7 @@ function SocialGiftsTab({ year }: { year: number }) {
         },
       ],
     };
-  }, [chartData, showGiven]);
+  }, [chartData, showGiven, currency]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -1393,7 +1401,7 @@ function SocialGiftsTab({ year }: { year: number }) {
               <CardContent className="p-5">
                 <p className="text-sm text-muted-foreground mb-1">总送出</p>
                 <p className="text-2xl font-bold text-expense tabular-nums">
-                  {formatCurrency(totalGiven, 'CNY')}
+                  {formatCurrency(totalGiven, currency)}
                 </p>
               </CardContent>
             </Card>
@@ -1401,7 +1409,7 @@ function SocialGiftsTab({ year }: { year: number }) {
               <CardContent className="p-5">
                 <p className="text-sm text-muted-foreground mb-1">总收到</p>
                 <p className="text-2xl font-bold text-income tabular-nums">
-                  {formatCurrency(totalReceived, 'CNY')}
+                  {formatCurrency(totalReceived, currency)}
                 </p>
               </CardContent>
             </Card>
@@ -1415,7 +1423,7 @@ function SocialGiftsTab({ year }: { year: number }) {
                   )}
                 >
                   {netBalance >= 0 ? '+' : ''}
-                  {formatCurrency(netBalance, 'CNY')}
+                  {formatCurrency(netBalance, currency)}
                 </p>
               </CardContent>
             </Card>
@@ -1498,10 +1506,10 @@ function SocialGiftsTab({ year }: { year: number }) {
                             {row.person_name}
                           </td>
                           <td className="py-2.5 text-right text-expense tabular-nums">
-                            {formatCurrency(row.given, 'CNY')}
+                            {formatCurrency(row.given, currency)}
                           </td>
                           <td className="py-2.5 text-right text-income tabular-nums">
-                            {formatCurrency(row.received, 'CNY')}
+                            {formatCurrency(row.received, currency)}
                           </td>
                           <td
                             className={cn(
@@ -1510,7 +1518,7 @@ function SocialGiftsTab({ year }: { year: number }) {
                             )}
                           >
                             {net >= 0 ? '+' : ''}
-                            {formatCurrency(row.net, 'CNY')}
+                            {formatCurrency(row.net, currency)}
                           </td>
                         </tr>
                       );
@@ -1523,6 +1531,7 @@ function SocialGiftsTab({ year }: { year: number }) {
 
           {clickedPerson && (
             <TransactionListDialog
+              currency={currency}
               open={!!clickedPerson}
               onOpenChange={(open) => { if (!open) setClickedPerson(null); }}
               title={`${clickedPerson} · ${showGiven ? '送出' : '收到'}`}
@@ -1547,6 +1556,7 @@ export default function StatisticsPage() {
   // Single source of truth for the selected year, shared across every tab.
   // Persisted so a refresh keeps the year + active tab the user was viewing.
   const [year, setYear] = usePersistentState('stats:year', dayjs().year());
+  const [currency, setCurrency] = usePersistentState('stats:currency', 'CNY');
   const [tab, setTab] = usePersistentState('stats:tab', 'overview');
 
   return (
@@ -1555,12 +1565,15 @@ export default function StatisticsPage() {
 
       <StreakCard />
 
-      <div className="flex items-center justify-between gap-3 border-t pt-5">
+      <div className="flex items-center justify-between flex-wrap gap-3 border-t pt-5">
         <h1 className="text-2xl font-bold tracking-tight">统计分析</h1>
-        <YearSelector year={year} onChange={setYear} />
+        <div className="flex items-center gap-2">
+          <CurrencySelect value={currency} onChange={setCurrency} />
+          <YearSelector year={year} onChange={setYear} />
+        </div>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab}>
+      <Tabs key={currency} value={tab} onValueChange={setTab}>
         <TabsList className="w-full grid grid-cols-4">
           <TabsTrigger value="overview" className="text-xs sm:text-sm">
             汇总分析
@@ -1577,16 +1590,16 @@ export default function StatisticsPage() {
         </TabsList>
 
         <TabsContent value="overview">
-          <OverviewTab year={year} />
+          <OverviewTab year={year} currency={currency} />
         </TabsContent>
         <TabsContent value="category">
-          <CategoryBreakdownTab year={year} />
+          <CategoryBreakdownTab year={year} currency={currency} />
         </TabsContent>
         <TabsContent value="member">
-          <MemberAnalysisTab year={year} />
+          <MemberAnalysisTab year={year} currency={currency} />
         </TabsContent>
         <TabsContent value="social">
-          <SocialGiftsTab year={year} />
+          <SocialGiftsTab year={year} currency={currency} />
         </TabsContent>
       </Tabs>
     </div>

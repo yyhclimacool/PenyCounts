@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{Datelike, NaiveTime, Utc};
+use futures::TryStreamExt;
 use rust_decimal::Decimal;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::errors::AppError;
@@ -32,6 +33,7 @@ pub(crate) async fn insert_transaction(
     family_id: Uuid,
     req: &CreateTransactionRequest,
 ) -> Result<Transaction, AppError> {
+    validate_transaction(conn, family_id, req).await?;
     let transaction = sqlx::query_as::<_, Transaction>(
         "INSERT INTO transactions (id, user_id, family_id, category_id, subcategory_id, type, amount, currency, date, time, location, note, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -60,8 +62,112 @@ pub(crate) async fn insert_transaction(
     Ok(transaction)
 }
 
-/// Split `amount` evenly across `members` and register each name in the
-/// family's member list. Blank and duplicate names are ignored.
+pub(crate) fn validate_amount(amount: Decimal) -> Result<(), AppError> {
+    if amount <= Decimal::ZERO
+        || amount.normalize().scale() > 2
+        || amount >= Decimal::from(10_000_000_000_000_i64)
+    {
+        return Err(AppError::Validation(
+            "金额须大于零，整数最多 13 位，小数最多两位".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_currency(currency: &str) -> Result<(), AppError> {
+    if currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()) {
+        return Err(AppError::Validation("请使用三位大写币种代码".into()));
+    }
+    Ok(())
+}
+
+async fn validate_transaction(
+    conn: &mut PgConnection,
+    family_id: Uuid,
+    req: &CreateTransactionRequest,
+) -> Result<(), AppError> {
+    validate_amount(req.amount)?;
+    validate_currency(&req.currency)?;
+    let valid = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+            SELECT FROM categories c
+            WHERE c.id = $1 AND (c.user_id IS NULL OR c.family_id = $2) AND c.type = $3
+            AND ($4::uuid IS NULL OR EXISTS (
+                SELECT FROM subcategories s WHERE s.id = $4 AND s.category_id = c.id
+                AND (s.user_id IS NULL OR s.family_id = $2))))",
+    )
+    .bind(req.category_id)
+    .bind(family_id)
+    .bind(&req.r#type)
+    .bind(req.subcategory_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !valid {
+        return Err(AppError::Validation("分类、子分类或收支方向不匹配".into()));
+    }
+    Ok(())
+}
+
+// Stable order keeps the extra cents with the same people after CSV round trips.
+fn split_amount(amount: Decimal, members: &[String]) -> Vec<(&str, Decimal)> {
+    let mut names: Vec<_> = members
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let count = names.len() as i64;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut normalized = amount;
+    normalized.rescale(2);
+    let cents = normalized.mantissa() as i64;
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let extra = i64::from((i as i64) < cents % count);
+            (name, Decimal::new(cents / count + extra, 2))
+        })
+        .collect()
+}
+
+async fn write_shares(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    family_id: Uuid,
+    rows: &[(Uuid, &str, Decimal)],
+) -> Result<(), AppError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for chunk in rows.chunks(5000) {
+        let mut q = QueryBuilder::new(
+            "INSERT INTO transaction_members (transaction_id, member_name, share_amount) ",
+        );
+        q.push_values(chunk, |mut b, (id, name, share)| {
+            b.push_bind(*id).push_bind(*name).push_bind(*share);
+        });
+        q.build().execute(&mut *conn).await?;
+    }
+    let mut names: Vec<_> = rows.iter().map(|r| r.1).collect();
+    names.sort_unstable();
+    names.dedup();
+    sqlx::query(
+        "INSERT INTO members (user_id, family_id, name)
+         SELECT $1, $2, name FROM unnest($3::text[]) AS names(name)
+         ORDER BY name ON CONFLICT (family_id, name) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(family_id)
+    .bind(names)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn write_members(
     conn: &mut PgConnection,
     user_id: Uuid,
@@ -70,43 +176,11 @@ async fn write_members(
     amount: Decimal,
     members: &[String],
 ) -> Result<(), AppError> {
-    let mut names: Vec<&str> = Vec::new();
-    for name in members.iter().map(|m| m.trim()) {
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return Ok(());
-    }
-
-    let share = amount / Decimal::from(names.len() as i64);
-    for member_name in names {
-        sqlx::query(
-            "INSERT INTO transaction_members (id, transaction_id, member_name, share_amount)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(txn_id)
-        .bind(member_name)
-        .bind(share)
-        .execute(&mut *conn)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO members (id, user_id, family_id, name)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (family_id, name) DO NOTHING",
-        )
-        .bind(Uuid::new_v4())
-        .bind(user_id)
-        .bind(family_id)
-        .bind(member_name)
-        .execute(&mut *conn)
-        .await?;
-    }
-
-    Ok(())
+    let rows: Vec<_> = split_amount(amount, members)
+        .into_iter()
+        .map(|(name, share)| (txn_id, name, share))
+        .collect();
+    write_shares(conn, user_id, family_id, &rows).await
 }
 
 pub async fn get_transaction(
@@ -127,17 +201,75 @@ pub async fn get_transaction(
 
 pub async fn get_transaction_members(
     pool: &PgPool,
+    family_id: Uuid,
     txn_id: Uuid,
 ) -> Result<Vec<TransactionMember>, AppError> {
-    tracing::debug!(txn_id = %txn_id, "svc::get_transaction_members: querying");
-    let members = sqlx::query_as::<_, TransactionMember>(
-        "SELECT * FROM transaction_members WHERE transaction_id = $1 ORDER BY member_name",
+    // A left join distinguishes an empty split from a missing or inaccessible entry.
+    let rows: Vec<(Option<Uuid>, Option<String>, Option<Decimal>)> = sqlx::query_as(
+        "SELECT m.id, m.member_name, m.share_amount FROM transactions t
+         LEFT JOIN transaction_members m ON m.transaction_id = t.id
+         WHERE t.id = $1 AND t.family_id = $2 ORDER BY m.member_name",
     )
     .bind(txn_id)
+    .bind(family_id)
     .fetch_all(pool)
     .await?;
-    tracing::debug!(txn_id = %txn_id, count = members.len(), "svc::get_transaction_members: done");
-    Ok(members)
+    if rows.is_empty() {
+        return Err(AppError::NotFound("Transaction not found".into()));
+    }
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, name, share)| {
+            Some(TransactionMember {
+                id: id?,
+                transaction_id: txn_id,
+                member_name: name?,
+                share_amount: share?,
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn pagination(page: Option<u32>, size: Option<u32>) -> (u32, u32, i64) {
+    let page = page.unwrap_or(1).max(1);
+    let size = size.unwrap_or(20).clamp(1, 100);
+    (page, size, i64::from(page - 1) * i64::from(size))
+}
+
+fn filtered<'a>(
+    select: &str,
+    family_id: Uuid,
+    f: &'a TransactionFilter,
+) -> QueryBuilder<'a, Postgres> {
+    let mut q = QueryBuilder::new(select.to_owned());
+    q.push(" WHERE t.family_id = ").push_bind(family_id);
+    macro_rules! condition {
+        ($field:expr, $sql:literal) => {
+            if let Some(value) = $field {
+                q.push(concat!(" AND ", $sql)).push_bind(value);
+            }
+        };
+    }
+    condition!(f.start_date, "t.date >= ");
+    condition!(f.end_date, "t.date <= ");
+    condition!(f.category_id, "t.category_id = ");
+    condition!(f.subcategory_id, "t.subcategory_id = ");
+    condition!(f.r#type.as_deref(), "t.type = ");
+    condition!(f.currency.as_deref(), "t.currency = ");
+    condition!(f.min_amount, "t.amount >= ");
+    condition!(f.max_amount, "t.amount <= ");
+    if let Some(name) = &f.member_name {
+        q.push(" AND EXISTS (SELECT FROM transaction_members m WHERE m.transaction_id = t.id AND m.member_name = ")
+            .push_bind(name).push(")");
+    }
+    if let Some(text) = f.search.as_deref().filter(|s| !s.is_empty()) {
+        let pattern = format!("%{text}%");
+        q.push(" AND (t.note ILIKE ").push_bind(pattern.clone())
+            .push(" OR t.location ILIKE ").push_bind(pattern.clone())
+            .push(" OR EXISTS (SELECT FROM transaction_members m WHERE m.transaction_id = t.id AND m.member_name ILIKE ")
+            .push_bind(pattern).push("))");
+    }
+    q
 }
 
 pub async fn list_transactions(
@@ -145,71 +277,22 @@ pub async fn list_transactions(
     family_id: Uuid,
     filter: TransactionFilter,
 ) -> Result<PaginatedResponse<Transaction>, AppError> {
-    let page = filter.page.unwrap_or(1).max(1);
-    let per_page = filter.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
-
-    let total: (i64,) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT t.id)::bigint FROM transactions t
-         LEFT JOIN transaction_members tm ON tm.transaction_id = t.id
-         WHERE t.family_id = $1
-           AND ($2::date IS NULL OR t.date >= $2)
-           AND ($3::date IS NULL OR t.date <= $3)
-           AND ($4::uuid IS NULL OR t.category_id = $4)
-           AND ($5::text IS NULL OR t.type = $5)
-           AND ($6::text IS NULL OR t.note ILIKE '%' || $6 || '%' OR t.location ILIKE '%' || $6 || '%' OR tm.member_name ILIKE '%' || $6 || '%')
-           AND ($7::text IS NULL OR tm.member_name = $7)
-           AND ($8::numeric IS NULL OR t.amount >= $8)
-           AND ($9::numeric IS NULL OR t.amount <= $9)
-           AND ($10::uuid IS NULL OR t.subcategory_id = $10)",
-    )
-    .bind(family_id)
-    .bind(filter.start_date)
-    .bind(filter.end_date)
-    .bind(filter.category_id)
-    .bind(&filter.r#type)
-    .bind(&filter.search)
-    .bind(&filter.member_name)
-    .bind(filter.min_amount)
-    .bind(filter.max_amount)
-    .bind(filter.subcategory_id)
-    .fetch_one(pool)
-    .await?;
-
-    let transactions = sqlx::query_as::<_, Transaction>(
-        "SELECT DISTINCT ON (t.date, t.time, t.id) t.* FROM transactions t
-         LEFT JOIN transaction_members tm ON tm.transaction_id = t.id
-         WHERE t.family_id = $1
-           AND ($2::date IS NULL OR t.date >= $2)
-           AND ($3::date IS NULL OR t.date <= $3)
-           AND ($4::uuid IS NULL OR t.category_id = $4)
-           AND ($5::text IS NULL OR t.type = $5)
-           AND ($6::text IS NULL OR t.note ILIKE '%' || $6 || '%' OR t.location ILIKE '%' || $6 || '%' OR tm.member_name ILIKE '%' || $6 || '%')
-           AND ($7::text IS NULL OR tm.member_name = $7)
-           AND ($8::numeric IS NULL OR t.amount >= $8)
-           AND ($9::numeric IS NULL OR t.amount <= $9)
-           AND ($10::uuid IS NULL OR t.subcategory_id = $10)
-         ORDER BY t.date DESC, t.time DESC, t.id
-         LIMIT $11 OFFSET $12",
-    )
-    .bind(family_id)
-    .bind(filter.start_date)
-    .bind(filter.end_date)
-    .bind(filter.category_id)
-    .bind(&filter.r#type)
-    .bind(&filter.search)
-    .bind(&filter.member_name)
-    .bind(filter.min_amount)
-    .bind(filter.max_amount)
-    .bind(filter.subcategory_id)
-    .bind(per_page as i64)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
-
+    let (page, per_page, offset) = pagination(filter.page, filter.per_page);
+    let total = filtered("SELECT COUNT(*) FROM transactions t", family_id, &filter)
+        .build_query_scalar()
+        .fetch_one(pool)
+        .await?;
+    let data = filtered("SELECT t.* FROM transactions t", family_id, &filter)
+        .push(" ORDER BY t.date DESC, t.time DESC, t.id LIMIT ")
+        .push_bind(i64::from(per_page))
+        .push(" OFFSET ")
+        .push_bind(offset)
+        .build_query_as()
+        .fetch_all(pool)
+        .await?;
     Ok(PaginatedResponse {
-        data: transactions,
-        total: total.0,
+        data,
+        total,
         page,
         per_page,
     })
@@ -225,25 +308,45 @@ pub async fn update_transaction(
     let mut tx = pool.begin().await?;
     let transaction = update_transaction_in(&mut tx, user_id, family_id, txn_id, &req).await?;
 
-    // Keep a 人情 record booked as this entry in step with it.
-    let sole_member = match req.members.as_deref() {
-        Some([only]) => Some(only.trim()).filter(|m| !m.is_empty()),
-        _ => None,
-    };
-    sqlx::query(
-        "UPDATE social_gifts
-         SET amount = $1, date = $2,
+    let counterpart: Option<String> = sqlx::query_scalar(
+        "SELECT person_name FROM social_gifts WHERE transaction_id = $1 AND family_id = $2 FOR UPDATE",
+    ).bind(txn_id).bind(family_id).fetch_optional(&mut *tx).await?;
+    if let Some(old) = counterpart {
+        let social: bool =
+            sqlx::query_scalar("SELECT name LIKE '%人情%' FROM categories WHERE id = $1")
+                .bind(req.category_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let shares = split_amount(req.amount, req.members.as_deref().unwrap_or_default());
+        let person = match shares.as_slice() {
+            [(name, _)] => *name,
+            many if many.iter().any(|(name, _)| *name == old) => &old,
+            _ => {
+                return Err(AppError::Validation(
+                    "请保留人情往来的对方，或只指定一位新成员".into(),
+                ))
+            }
+        };
+        if !social {
+            return Err(AppError::Validation(
+                "关联人情记录的交易须使用人情分类".into(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE social_gifts SET amount = $1, date = $2,
              type = CASE WHEN $3 = 'income' THEN 'receive' ELSE 'give' END,
-             person_name = COALESCE($4, person_name)
-         WHERE transaction_id = $5",
-    )
-    .bind(transaction.amount)
-    .bind(transaction.date)
-    .bind(&transaction.r#type)
-    .bind(sole_member)
-    .bind(txn_id)
-    .execute(&mut *tx)
-    .await?;
+             person_name = $4, currency = $5 WHERE transaction_id = $6 AND family_id = $7",
+        )
+        .bind(transaction.amount)
+        .bind(transaction.date)
+        .bind(&transaction.r#type)
+        .bind(person)
+        .bind(&transaction.currency)
+        .bind(txn_id)
+        .bind(family_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
     Ok(transaction)
@@ -258,6 +361,7 @@ pub(crate) async fn update_transaction_in(
     txn_id: Uuid,
     req: &CreateTransactionRequest,
 ) -> Result<Transaction, AppError> {
+    validate_transaction(conn, family_id, req).await?;
     let transaction = sqlx::query_as::<_, Transaction>(
         "UPDATE transactions
          SET category_id = $1, subcategory_id = $2, type = $3, amount = $4, currency = $5,
@@ -297,57 +401,21 @@ pub async fn export_csv(
     family_id: Uuid,
     filter: TransactionFilter,
 ) -> Result<String, AppError> {
-    let mut conditions = vec!["t.family_id = $1".to_string()];
-    let mut idx = 2u32;
-
-    macro_rules! push_filter {
-        ($opt:expr, $sql:expr) => {
-            if $opt.is_some() {
-                conditions.push(format!($sql, idx));
-                idx += 1;
-            }
-        };
-    }
-
-    push_filter!(filter.start_date, "t.date >= ${}::date");
-    push_filter!(filter.end_date, "t.date <= ${}::date");
-    push_filter!(filter.category_id, "t.category_id = ${}::uuid");
-    push_filter!(filter.r#type, "t.type = ${}::text");
-    push_filter!(filter.member_name, "tm.member_name = ${}::text");
-    push_filter!(filter.min_amount, "t.amount >= ${}::numeric");
-    push_filter!(filter.max_amount, "t.amount <= ${}::numeric");
-    push_filter!(filter.subcategory_id, "t.subcategory_id = ${}::uuid");
-
-    let where_clause = conditions.join(" AND ");
-    let sql = format!(
-        "SELECT DISTINCT ON (t.date, t.created_at, t.id)
-           t.note, t.date, c.name as category_name, s.name as subcategory_name,
+    let mut query = filtered(
+        "SELECT t.note, t.date, t.time, t.currency, c.name as category_name, s.name as subcategory_name,
            t.amount, t.type, t.location,
-           COALESCE(string_agg(DISTINCT tm.member_name, ', '), '') as members
+           COALESCE((SELECT string_agg(DISTINCT m.member_name, ', ' ORDER BY m.member_name)
+                     FROM transaction_members m WHERE m.transaction_id = t.id), '') as members
          FROM transactions t
          LEFT JOIN categories c ON c.id = t.category_id
-         LEFT JOIN subcategories s ON s.id = t.subcategory_id
-         LEFT JOIN transaction_members tm ON tm.transaction_id = t.id
-         WHERE {}
-         GROUP BY t.id, t.note, t.date, c.name, s.name, t.amount, t.type, t.location, t.created_at
-         ORDER BY t.date ASC, t.created_at ASC, t.id",
-        where_clause
+         LEFT JOIN subcategories s ON s.id = t.subcategory_id",
+        family_id, &filter,
     );
-
-    let mut query = sqlx::query_as::<_, ExportRow>(&sql).bind(family_id);
-    if let Some(v) = filter.start_date { query = query.bind(v); }
-    if let Some(v) = filter.end_date { query = query.bind(v); }
-    if let Some(v) = filter.category_id { query = query.bind(v); }
-    if let Some(v) = &filter.r#type { query = query.bind(v); }
-    if let Some(v) = &filter.member_name { query = query.bind(v); }
-    if let Some(v) = filter.min_amount { query = query.bind(v); }
-    if let Some(v) = filter.max_amount { query = query.bind(v); }
-    if let Some(v) = filter.subcategory_id { query = query.bind(v); }
-
-    let rows = query.fetch_all(pool).await?;
-
-    let mut csv = String::from("\u{FEFF}备注,日期,分类,子分类,金额,收支,流水,月份,人员,地点\n");
-    for row in &rows {
+    query.push(" ORDER BY t.date, t.created_at, t.id");
+    let mut rows = query.build_query_as::<ExportRow>().fetch(pool);
+    let mut csv =
+        String::from("\u{FEFF}备注,日期,分类,子分类,金额,收支,流水,月份,人员,地点,币种,时间\n");
+    while let Some(row) = rows.try_next().await? {
         let note = row.note.as_deref().unwrap_or("");
         let date_str = row.date.format("%Y/%m/%d").to_string();
         let cat = row.category_name.as_deref().unwrap_or("");
@@ -355,10 +423,11 @@ pub async fn export_csv(
         let amount_f = row.amount.to_string();
         let type_label = if row.r#type == "income" { "收入" } else { "支出" };
         let flow = if row.r#type == "income" {
-            format!("¥{}", row.amount)
+            format!("{} {}", row.currency, row.amount)
         } else {
-            format!("-¥{}", row.amount)
+            format!("-{} {}", row.currency, row.amount)
         };
+        let flow = csv_escape(&flow);
         let month = format!("{} 月", row.date.month());
         let members = &row.members;
         let location = row.location.as_deref().unwrap_or("");
@@ -370,8 +439,19 @@ pub async fn export_csv(
         let escaped_location = csv_escape(location);
 
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
-            escaped_note, date_str, escaped_cat, escaped_sub, amount_f, type_label, flow, month, escaped_members, escaped_location
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            escaped_note,
+            date_str,
+            escaped_cat,
+            escaped_sub,
+            amount_f,
+            type_label,
+            flow,
+            month,
+            escaped_members,
+            escaped_location,
+            csv_escape(&row.currency),
+            row.time
         ));
     }
 
@@ -379,7 +459,7 @@ pub async fn export_csv(
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+    if s.contains(',') || s.contains('"') || s.contains(['\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -388,6 +468,8 @@ fn csv_escape(s: &str) -> String {
 
 #[derive(sqlx::FromRow)]
 struct ExportRow {
+    time: NaiveTime,
+    currency: String,
     note: Option<String>,
     date: chrono::NaiveDate,
     category_name: Option<String>,
@@ -686,6 +768,46 @@ fn classify_transaction(csv_cat: &str, note: &str, txn_type: &str) -> (&'static 
     ("其他支出", Some("其他"))
 }
 
+async fn insert_batch(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    family_id: Uuid,
+    batch: &[(Uuid, CreateTransactionRequest)],
+) -> Result<(), AppError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut q = QueryBuilder::new(
+        "INSERT INTO transactions (id, user_id, family_id, category_id, subcategory_id, type,
+         amount, currency, date, time, location, note, created_at) ",
+    );
+    q.push_values(batch, |mut b, (id, row)| {
+        b.push_bind(*id)
+            .push_bind(user_id)
+            .push_bind(family_id)
+            .push_bind(row.category_id)
+            .push_bind(row.subcategory_id)
+            .push_bind(&row.r#type)
+            .push_bind(row.amount)
+            .push_bind(&row.currency)
+            .push_bind(row.date)
+            .push_bind(row.time)
+            .push_bind(&row.location)
+            .push_bind(&row.note)
+            .push_bind(Utc::now());
+    });
+    q.build().execute(&mut *conn).await?;
+    let shares: Vec<_> = batch
+        .iter()
+        .flat_map(|(id, row)| {
+            split_amount(row.amount, row.members.as_deref().unwrap_or_default())
+                .into_iter()
+                .map(move |(name, share)| (*id, name, share))
+        })
+        .collect();
+    write_shares(conn, user_id, family_id, &shares).await
+}
+
 pub async fn import_csv(
     pool: &PgPool,
     user_id: Uuid,
@@ -728,6 +850,8 @@ pub async fn import_csv(
     let idx_date = find("日期").unwrap_or(1);
     let idx_cat = find("分类").unwrap_or(2);
     let idx_sub = find("子分类");
+    let idx_currency = find("币种");
+    let idx_time = find("时间");
     let idx_amount = find("金额").unwrap_or(3);
     let idx_type = find("收支").unwrap_or(4);
     let idx_member = find("人员").unwrap_or(7);
@@ -740,6 +864,7 @@ pub async fn import_csv(
 
     let mut tx = pool.begin().await?;
 
+    let mut batch = Vec::with_capacity(500);
     for result in reader.records() {
         total += 1;
         let row = total + 1;
@@ -783,6 +908,31 @@ pub async fn import_csv(
             }
         };
 
+        let currency = idx_currency
+            .and_then(|i| record.get(i))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("CNY")
+            .to_uppercase();
+        let time = match idx_time.and_then(|i| record.get(i)).map(str::trim) {
+            None | Some("") => NaiveTime::MIN,
+            Some(v) => match v
+                .parse::<NaiveTime>()
+                .or_else(|_| NaiveTime::parse_from_str(v, "%H:%M"))
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    errors.push(format!("行 {row}: 无效时间 '{v}'"));
+                    skipped += 1;
+                    continue;
+                }
+            },
+        };
+        if let Err(e) = validate_amount(amount).and_then(|_| validate_currency(&currency)) {
+            errors.push(format!("行 {row}: {e}"));
+            skipped += 1;
+            continue;
+        }
         let txn_type = match type_str {
             "支出" => "expense",
             "收入" => "income",
@@ -803,8 +953,11 @@ pub async fn import_csv(
             } else {
                 None
             };
-            // 子分类列为空或未匹配时，再用关键词分类补充推断子分类
+            // Preserve an explicitly empty subcategory in an exported ledger.
             let sid = sid.or_else(|| {
+                if idx_sub.is_some() && csv_sub.is_empty() {
+                    return None;
+                }
                 let (_, kw_sub) = classify_transaction(&csv_category, &note, txn_type);
                 kw_sub.and_then(|name| info.subs.get(name).copied())
             });
@@ -839,63 +992,33 @@ pub async fn import_csv(
                 .collect()
         };
 
-        let txn_id = Uuid::new_v4();
-        let now = Utc::now();
-        let time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-
-        sqlx::query(
-            "INSERT INTO transactions (id, user_id, family_id, category_id, subcategory_id, type, amount, currency, date, time, location, note, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(txn_id)
-        .bind(user_id)
-        .bind(family_id)
-        .bind(category_id)
-        .bind(subcategory_id)
-        .bind(txn_type)
-        .bind(amount)
-        .bind("CNY")
-        .bind(date)
-        .bind(time)
-        .bind(if location.is_empty() { None } else { Some(&location) })
-        .bind(if note.is_empty() { None } else { Some(&note) })
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
-        if !members.is_empty() {
-            let member_count = Decimal::from(members.len() as i64);
-            let share = amount / member_count;
-
-            for member_name in &members {
-                sqlx::query(
-                    "INSERT INTO transaction_members (id, transaction_id, member_name, share_amount)
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(Uuid::new_v4())
-                .bind(txn_id)
-                .bind(member_name)
-                .bind(share)
-                .execute(&mut *tx)
-                .await?;
-
-                sqlx::query(
-                    "INSERT INTO members (id, user_id, family_id, name)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (family_id, name) DO NOTHING",
-                )
-                .bind(Uuid::new_v4())
-                .bind(user_id)
-                .bind(family_id)
-                .bind(member_name)
-                .execute(&mut *tx)
-                .await?;
-            }
+        if location.chars().count() > 255 || members.iter().any(|m| m.chars().count() > 100) {
+            errors.push(format!("行 {row}: 地点或成员名称过长"));
+            skipped += 1;
+            continue;
         }
-
+        batch.push((
+            Uuid::new_v4(),
+            CreateTransactionRequest {
+                category_id,
+                subcategory_id,
+                r#type: txn_type.to_owned(),
+                amount,
+                currency,
+                date,
+                time,
+                location: (!location.is_empty()).then_some(location),
+                note: (!note.is_empty()).then_some(note),
+                members: Some(members),
+            },
+        ));
+        if batch.len() == 500 {
+            insert_batch(&mut tx, user_id, family_id, &batch).await?;
+            batch.clear();
+        }
         imported += 1;
     }
-
+    insert_batch(&mut tx, user_id, family_id, &batch).await?;
     tx.commit().await?;
 
     tracing::info!(
@@ -911,4 +1034,39 @@ pub async fn import_csv(
         skipped,
         errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_conserves_cents_and_ignores_duplicates() {
+        let names = ["C", " A ", "", "B", "A"].map(String::from);
+        for cents in [1, 2, 3, 1000, 999_999_999_999_999] {
+            let amount = Decimal::new(cents, 2);
+            let shares = split_amount(amount, &names);
+            assert_eq!(shares.len(), 3);
+            assert_eq!(shares.iter().map(|s| s.1).sum::<Decimal>(), amount);
+            assert!(shares[0].1 - shares[2].1 <= Decimal::new(1, 2));
+        }
+        assert_eq!(
+            split_amount(Decimal::TEN, &names)[0],
+            ("A", Decimal::new(334, 2))
+        );
+    }
+
+    #[test]
+    fn pagination_widens_before_multiplication() {
+        assert_eq!(pagination(Some(0), Some(0)), (1, 1, 0));
+        assert_eq!(pagination(Some(u32::MAX), Some(101)).2, 429_496_729_400);
+    }
+
+    #[test]
+    fn invalid_amounts_are_rejected_before_storage() {
+        for value in ["0", "-1", "0.001", "10000000000000"] {
+            assert!(validate_amount(value.parse().unwrap()).is_err());
+        }
+        assert!(validate_amount("1.000".parse().unwrap()).is_ok());
+    }
 }

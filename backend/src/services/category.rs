@@ -200,6 +200,7 @@ pub async fn create_subcategory(
         ));
     }
 
+    get_category(pool, family_id, category_id).await?;
     let max_sort: Option<i32> = sqlx::query_scalar(
         "SELECT MAX(sort_order) FROM subcategories WHERE category_id = $1 AND (user_id IS NULL OR family_id = $2)",
     )
