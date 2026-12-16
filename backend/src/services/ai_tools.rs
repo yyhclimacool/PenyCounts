@@ -177,6 +177,7 @@ pub fn definitions() -> Value {
             "get_statistics",
             "获取统计数据：月度收支趋势、一级分类占比、子分类明细、人员分摊。",
             json!({
+                "currency": { "type": "string", "description": "统计币种代码，默认 CNY，各币种独立统计" },
                 "stat_type": {
                     "type": "string",
                     "enum": ["monthly_trend", "category_breakdown", "subcategory_breakdown", "member_breakdown"],
@@ -196,6 +197,7 @@ pub fn definitions() -> Value {
             json!({
                 "type": gift_type,
                 "person_name": { "type": "string", "description": "对方姓名（收礼人或送礼人），不是我方经手人" },
+                "currency": { "type": "string", "description": "币种代码，默认 CNY" },
                 "amount": { "type": "number", "description": "金额（礼物填购买金额）" },
                 "occasion": { "type": "string", "enum": social_gift::OCCASIONS, "description": "事由" },
                 "kind": { "type": "string", "enum": social_gift::KINDS, "description": "形式：红包 / 礼金 / 礼物（送实物时用礼物）" },
@@ -427,7 +429,8 @@ impl CategoryTree {
         let subcategories = sqlx::query_as::<_, Subcategory>(
             "SELECT s.* FROM subcategories s
              JOIN categories c ON s.category_id = c.id
-             WHERE c.user_id IS NULL OR c.family_id = $1
+             WHERE (c.user_id IS NULL OR c.family_id = $1)
+               AND (s.user_id IS NULL OR s.family_id = $1)
              ORDER BY s.sort_order",
         )
         .bind(family_id)
@@ -677,12 +680,12 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     };
 
     // Totals cover the full filtered range, independent of the row limit.
-    let (total_count, total_income, total_expense): (i64, Decimal, Decimal) = sqlx::query_as(&format!(
-        "SELECT COUNT(*)::bigint,
+    let totals: Vec<(String, i64, Decimal, Decimal)> = sqlx::query_as(&format!(
+        "SELECT t.currency, COUNT(*)::bigint,
                 COALESCE(SUM(t.amount) FILTER (WHERE t.type = 'income'), 0),
                 COALESCE(SUM(t.amount) FILTER (WHERE t.type = 'expense'), 0)
          FROM transactions t
-         WHERE {TXN_FILTER}"
+         WHERE {TXN_FILTER} GROUP BY t.currency ORDER BY t.currency"
     ))
     .bind(ctx.family_id)
     .bind(start)
@@ -692,9 +695,22 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     .bind(type_filter)
     .bind(member)
     .bind(keyword)
-    .fetch_one(&ctx.pool)
+    .fetch_all(&ctx.pool)
     .await
     .map_err(db_err)?;
+    let total_count: i64 = totals.iter().map(|r| r.1).sum();
+    let summary = totals
+        .iter()
+        .map(|(currency, _, income, expense)| {
+            format!(
+                "{currency} 总收入 {} / 总支出 {} / 净额 {}",
+                money(*income),
+                money(*expense),
+                money(*income - *expense)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let rows = sqlx::query_as::<_, Transaction>(&format!(
         "SELECT t.* FROM transactions t WHERE {TXN_FILTER} {order_clause} LIMIT $9"
@@ -751,11 +767,8 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     };
 
     Ok(ToolOutput::new(format!(
-        "查询结果（{start} 至 {end}，{sort_label}）:\n该范围共 {total_count} 条，本次返回 {} 条\n区间总收入: {} CNY\n区间总支出: {} CNY\n净额: {} CNY\n\n明细:\n{}{truncated}",
+        "查询结果（{start} 至 {end}，{sort_label}）:\n该范围共 {total_count} 条，本次返回 {} 条\n{summary}\n\n明细:\n{}{truncated}",
         rows.len(),
-        money(total_income),
-        money(total_expense),
-        money(total_income - total_expense),
         if lines.is_empty() { "无记录".to_string() } else { lines.join("\n") },
     )))
 }
@@ -765,12 +778,13 @@ async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     let existing = transaction::get_transaction(&ctx.pool, ctx.family_id, txn_id)
         .await
         .map_err(|_| format!("找不到账单 {txn_id}，请先用 query_transactions 查询"))?;
-    let current_members: Vec<String> = transaction::get_transaction_members(&ctx.pool, txn_id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|m| m.member_name)
-        .collect();
+    let current_members: Vec<String> =
+        transaction::get_transaction_members(&ctx.pool, ctx.family_id, txn_id)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|m| m.member_name)
+            .collect();
     let tree = CategoryTree::load(&ctx.pool, ctx.family_id).await.map_err(db_err)?;
 
     let new_type = match arg_str(args, "type") {
@@ -913,9 +927,12 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
     let period = month.map_or_else(|| format!("{year}年"), |m| format!("{year}年{m}月"));
     let (pool, family_id) = (&ctx.pool, ctx.family_id);
 
+    let currency = arg_str(args, "currency").unwrap_or("CNY").to_uppercase();
     let text = match stat_type {
         "monthly_trend" => {
-            let data = stats::monthly_trend(pool, family_id, year).await.map_err(db_err)?;
+            let data = stats::monthly_trend(pool, family_id, &currency, year)
+                .await
+                .map_err(db_err)?;
             if data.is_empty() {
                 return Ok(ToolOutput::new(format!("{year}年暂无收支记录")));
             }
@@ -940,9 +957,10 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
             lines.join("\n")
         }
         "category_breakdown" => {
-            let data = stats::category_breakdown(pool, family_id, year, month, Some(kind))
-                .await
-                .map_err(db_err)?;
+            let data =
+                stats::category_breakdown(pool, family_id, &currency, year, month, Some(kind))
+                    .await
+                    .map_err(db_err)?;
             if data.is_empty() {
                 return Ok(ToolOutput::new(format!("{period}暂无{}数据", type_label(kind))));
             }
@@ -961,12 +979,13 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
         }
         "subcategory_breakdown" => {
             let only = arg_str(args, "category_name");
-            let data: Vec<_> = stats::subcategory_breakdown(pool, family_id, year, month, Some(kind))
-                .await
-                .map_err(db_err)?
-                .into_iter()
-                .filter(|r| only.is_none_or(|c| r.category_name == c))
-                .collect();
+            let data: Vec<_> =
+                stats::subcategory_breakdown(pool, family_id, &currency, year, month, Some(kind))
+                    .await
+                    .map_err(db_err)?
+                    .into_iter()
+                    .filter(|r| only.is_none_or(|c| r.category_name == c))
+                    .collect();
             if data.is_empty() {
                 return Ok(ToolOutput::new(format!("{period}暂无{}数据", type_label(kind))));
             }
@@ -989,7 +1008,7 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
             lines.join("\n")
         }
         "member_breakdown" => {
-            let data = stats::member_breakdown(pool, family_id, year, month, Some(kind))
+            let data = stats::member_breakdown(pool, family_id, &currency, year, month, Some(kind))
                 .await
                 .map_err(db_err)?;
             if data.is_empty() {
@@ -1003,7 +1022,7 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
         }
         other => return Err(format!("不支持的统计类型: {other}")),
     };
-    Ok(ToolOutput::new(text))
+    Ok(ToolOutput::new(format!("币种 {currency}\n{text}")))
 }
 
 // ── 人情往来 ──────────────────────────────────────────────────────────
@@ -1060,7 +1079,7 @@ async fn create_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
             relation,
             occasion,
             amount,
-            currency: "CNY".to_string(),
+            currency: arg_str(args, "currency").unwrap_or("CNY").to_uppercase(),
             date,
             note,
             kind: kind_arg(args),
@@ -1170,7 +1189,7 @@ async fn update_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     };
     let members = match arg_str(args, "person_name") {
         Some(p) => vec![p.to_string()],
-        None => transaction::get_transaction_members(&ctx.pool, txn.id)
+        None => transaction::get_transaction_members(&ctx.pool, ctx.family_id, txn.id)
             .await
             .map_err(db_err)?
             .into_iter()
@@ -1391,8 +1410,15 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     }
     entries.sort_by_key(|e| std::cmp::Reverse(e.date));
 
-    let given: Decimal = entries.iter().filter(|e| e.give).map(|e| e.amount).sum();
-    let received: Decimal = entries.iter().filter(|e| !e.give).map(|e| e.amount).sum();
+    let mut totals = BTreeMap::<&str, (Decimal, Decimal)>::new();
+    for entry in &entries {
+        let (given, received) = totals.entry(&entry.currency).or_default();
+        if entry.give {
+            *given += entry.amount;
+        } else {
+            *received += entry.amount;
+        }
+    }
 
     let range_label = match (start, end) {
         (Some(s), Some(e)) => format!("{s} 至 {e}"),
@@ -1410,12 +1436,17 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     let filter_label = if filters.is_empty() { String::new() } else { format!("，{}", filters.join("，")) };
 
     let mut out = format!(
-        "人情往来查询（{range_label}{filter_label}）\n共 {} 笔｜送出合计 {}｜收到合计 {}｜净额（收到-送出）{}",
-        entries.len(),
-        money(given),
-        money(received),
-        money(received - given),
+        "人情往来查询（{range_label}{filter_label}）\n共 {} 笔",
+        entries.len()
     );
+    for (currency, (given, received)) in totals {
+        out.push_str(&format!(
+            "\n{currency} 送出合计 {}｜收到合计 {}｜净额 {}",
+            money(given),
+            money(received),
+            money(received - given)
+        ));
+    }
 
     if person.is_none() && !entries.is_empty() {
         let per_person = per_person_totals(ctx, start, end, gift_type, &standalone).await?;
@@ -1457,8 +1488,8 @@ async fn per_person_totals(
     gift_type: Option<&str>,
     standalone: &[SocialGift],
 ) -> Result<Vec<(String, (Decimal, Decimal))>, String> {
-    let rows: Vec<(String, Decimal, Decimal)> = sqlx::query_as(
-        "SELECT tm.member_name,
+    let rows: Vec<(String, String, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT tm.member_name, t.currency,
                 COALESCE(SUM(tm.share_amount) FILTER (WHERE t.type = 'expense'), 0),
                 COALESCE(SUM(tm.share_amount) FILTER (WHERE t.type = 'income'), 0)
          FROM transactions t
@@ -1469,7 +1500,7 @@ async fn per_person_totals(
            AND ($2::date IS NULL OR t.date >= $2)
            AND ($3::date IS NULL OR t.date <= $3)
            AND ($4::text IS NULL OR t.type = $4)
-         GROUP BY tm.member_name",
+         GROUP BY tm.member_name, t.currency",
     )
     .bind(ctx.family_id)
     .bind(start)
@@ -1480,13 +1511,15 @@ async fn per_person_totals(
     .map_err(db_err)?;
 
     let mut totals: BTreeMap<String, (Decimal, Decimal)> = BTreeMap::new();
-    for (name, g, r) in rows {
-        let e = totals.entry(name).or_default();
+    for (name, currency, g, r) in rows {
+        let e = totals.entry(format!("{name} ({currency})")).or_default();
         e.0 += g;
         e.1 += r;
     }
     for gift in standalone {
-        let e = totals.entry(gift.person_name.clone()).or_default();
+        let e = totals
+            .entry(format!("{} ({})", gift.person_name, gift.currency))
+            .or_default();
         if gift.r#type == "give" {
             e.0 += gift.amount;
         } else {

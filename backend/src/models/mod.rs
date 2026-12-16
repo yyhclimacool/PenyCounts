@@ -29,15 +29,6 @@ pub struct Family {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct FamilyMember {
-    pub id: Uuid,
-    pub family_id: Uuid,
-    pub user_id: Uuid,
-    pub role: String,
-    pub joined_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Category {
     pub id: Uuid,
     pub user_id: Option<Uuid>,
@@ -316,6 +307,7 @@ pub struct ImportCsvRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TransactionFilter {
+    pub currency: Option<String>,
     pub start_date: Option<NaiveDate>,
     pub end_date: Option<NaiveDate>,
     pub category_id: Option<Uuid>,
@@ -341,18 +333,26 @@ pub struct SocialGiftFilter {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct StatsCurrencyQuery {
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StatsYearQuery {
+    pub currency: Option<String>,
     pub year: i32,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct StatsYearMonthQuery {
+    pub currency: Option<String>,
     pub year: i32,
     pub month: u32,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct StatsBreakdownQuery {
+    pub currency: Option<String>,
     pub year: i32,
     pub month: Option<u32>,
     pub r#type: Option<String>,
@@ -360,6 +360,7 @@ pub struct StatsBreakdownQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct StatsMemberQuery {
+    pub currency: Option<String>,
     pub year: i32,
     pub month: Option<u32>,
     pub r#type: Option<String>,
@@ -538,8 +539,9 @@ pub struct Budget {
 }
 
 /// A budget enriched with the actual amount spent in the current period.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct BudgetWithSpent {
+    pub currency: String,
     pub id: Uuid,
     pub category_id: Option<Uuid>,
     pub category_name: Option<String>,

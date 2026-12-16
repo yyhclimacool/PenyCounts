@@ -1,5 +1,4 @@
 use chrono::{NaiveTime, Utc};
-use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -133,6 +132,7 @@ where
                 s.id AS subcategory_id, s.name AS subcategory_name
          FROM categories c
          LEFT JOIN subcategories s ON s.category_id = c.id AND s.name = $3
+           AND (s.user_id IS NULL OR s.family_id = $1)
          WHERE (c.user_id IS NULL OR c.family_id = $1)
            AND c.type = $2
            AND c.name LIKE '%人情%'
@@ -162,9 +162,8 @@ fn validate(req: &CreateSocialGiftRequest) -> Result<(), AppError> {
     if req.occasion.trim().is_empty() {
         return Err(AppError::Validation("Occasion cannot be empty".to_string()));
     }
-    if req.amount <= Decimal::ZERO {
-        return Err(AppError::Validation("Amount must be positive".to_string()));
-    }
+    transaction::validate_amount(req.amount)?;
+    transaction::validate_currency(&req.currency)?;
     if req.kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
         return Err(AppError::Validation(
             "Kind must be one of 红包 / 礼金 / 礼物".to_string(),
@@ -277,9 +276,7 @@ pub async fn list_social_gifts(
     family_id: Uuid,
     filter: SocialGiftFilter,
 ) -> Result<PaginatedResponse<SocialGift>, AppError> {
-    let page = filter.page.unwrap_or(1).max(1);
-    let per_page = filter.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) = transaction::pagination(filter.page, filter.per_page);
 
     let total: (i64,) = sqlx::query_as(
         "SELECT COUNT(*)::bigint FROM social_gifts
@@ -329,6 +326,23 @@ pub async fn list_social_gifts(
     })
 }
 
+// Direct transaction edits and FK cascades already lock the ledger first.
+async fn lock_ledger(
+    conn: &mut PgConnection,
+    family_id: Uuid,
+    gift_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "SELECT t.id FROM transactions t JOIN social_gifts g ON g.transaction_id = t.id
+         WHERE g.id = $1 AND g.family_id = $2 AND t.family_id = $2 FOR UPDATE OF t",
+    )
+    .bind(gift_id)
+    .bind(family_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Update a gift; if it is linked to a ledger entry, that transaction is kept in
 /// sync (amount, date, direction, counterpart, note). `req.kind` re-picks the
 /// ledger subcategory; `None` keeps the current one unless the direction changed.
@@ -341,6 +355,7 @@ pub async fn update_social_gift(
     validate(&req)?;
     let mut tx = pool.begin().await?;
 
+    lock_ledger(&mut tx, family_id, gift_id).await?;
     let old = sqlx::query_as::<_, SocialGift>(
         "SELECT * FROM social_gifts WHERE id = $1 AND family_id = $2 FOR UPDATE",
     )
@@ -464,6 +479,7 @@ pub async fn delete_social_gift(
 ) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
 
+    lock_ledger(&mut tx, family_id, gift_id).await?;
     let deleted: Option<Option<Uuid>> = sqlx::query_scalar(
         "DELETE FROM social_gifts WHERE id = $1 AND family_id = $2 RETURNING transaction_id",
     )

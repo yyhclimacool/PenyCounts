@@ -79,22 +79,27 @@ async fn export_custom_categories(
     family_id: Uuid,
 ) -> Result<Vec<CategorySettings>, AppError> {
     let categories = sqlx::query_as::<_, Category>(
-        "SELECT * FROM categories WHERE user_id IS NOT NULL AND family_id = $1 ORDER BY type, sort_order, name",
+        "SELECT c.* FROM categories c WHERE c.family_id = $1 OR
+         (c.user_id IS NULL AND EXISTS (
+            SELECT FROM subcategories s WHERE s.category_id = c.id AND s.family_id = $1
+         )) ORDER BY type, sort_order, name",
     )
     .bind(family_id)
     .fetch_all(pool)
     .await?;
-
+    let mut by_parent = std::collections::HashMap::<Uuid, Vec<Subcategory>>::new();
+    for sub in sqlx::query_as::<_, Subcategory>(
+        "SELECT * FROM subcategories WHERE family_id = $1 ORDER BY sort_order, name",
+    )
+    .bind(family_id)
+    .fetch_all(pool)
+    .await?
+    {
+        by_parent.entry(sub.category_id).or_default().push(sub);
+    }
     let mut result = Vec::with_capacity(categories.len());
     for cat in categories {
-        let subs = sqlx::query_as::<_, Subcategory>(
-            "SELECT * FROM subcategories WHERE category_id = $1 AND user_id IS NOT NULL AND family_id = $2 ORDER BY sort_order, name",
-        )
-        .bind(cat.id)
-        .bind(family_id)
-        .fetch_all(pool)
-        .await?;
-
+        let subs = by_parent.remove(&cat.id).unwrap_or_default();
         result.push(CategorySettings {
             name: cat.name,
             r#type: cat.r#type,
@@ -117,6 +122,7 @@ pub async fn import_settings(
     family_id: Uuid,
     data: SettingsExport,
 ) -> Result<SettingsImportResult, AppError> {
+    let mut tx = pool.begin().await?;
     let mut applied: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
@@ -151,7 +157,7 @@ pub async fn import_settings(
                 q = q.bind(a);
             }
             q = q.bind(Utc::now()).bind(user_id);
-            q.execute(pool).await?;
+            q.execute(&mut *tx).await?;
             applied.push("个人资料".to_string());
         }
     }
@@ -166,7 +172,7 @@ pub async fn import_settings(
                 sqlx::query("UPDATE families SET name = $1 WHERE id = $2")
                     .bind(&name)
                     .bind(family_id)
-                    .execute(pool)
+                    .execute(&mut *tx)
                     .await?;
                 applied.push("家庭信息".to_string());
             }
@@ -178,53 +184,35 @@ pub async fn import_settings(
         if c.api_url.trim().is_empty() || c.model_name.trim().is_empty() {
             skipped.push("LLM 配置（缺少必填项）".to_string());
         } else {
-            sqlx::query("UPDATE llm_configs SET is_active = false WHERE family_id = $1")
-                .bind(family_id)
-                .execute(pool)
-                .await?;
-            sqlx::query(
-                "INSERT INTO llm_configs (id, user_id, family_id, provider, api_url, api_key, model_name, is_active)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, true)",
-            )
-            .bind(Uuid::new_v4())
-            .bind(user_id)
-            .bind(family_id)
-            .bind(c.provider.trim())
-            .bind(c.api_url.trim())
-            .bind(&c.api_key)
-            .bind(c.model_name.trim())
-            .execute(pool)
-            .await?;
+            let req = crate::models::LlmConfigRequest {
+                provider: c.provider.trim().into(),
+                api_url: c.api_url.trim().into(),
+                api_key: c.api_key,
+                model_name: c.model_name.trim().into(),
+            };
+            super::ai::insert_active_config(&mut tx, user_id, family_id, &req).await?;
             applied.push("LLM 配置".to_string());
         }
     }
 
     // ── Members: insert names that don't already exist (family-scoped unique).
     if let Some(names) = data.members {
-        let mut added = 0usize;
-        for raw in names {
-            let name = raw.trim().to_string();
-            if name.is_empty() || name.len() > 100 {
-                continue;
-            }
-            let exists: Option<(Uuid,)> =
-                sqlx::query_as("SELECT id FROM members WHERE family_id = $1 AND name = $2")
-                    .bind(family_id)
-                    .bind(&name)
-                    .fetch_optional(pool)
-                    .await?;
-            if exists.is_some() {
-                continue;
-            }
-            sqlx::query("INSERT INTO members (id, user_id, family_id, name) VALUES ($1, $2, $3, $4)")
-                .bind(Uuid::new_v4())
-                .bind(user_id)
-                .bind(family_id)
-                .bind(&name)
-                .execute(pool)
-                .await?;
-            added += 1;
-        }
+        let names: Vec<_> = names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 100)
+            .collect();
+        let added = sqlx::query(
+            "INSERT INTO members (user_id, family_id, name)
+             SELECT DISTINCT $1::uuid, $2::uuid, name FROM unnest($3::text[]) AS m(name)
+             ORDER BY name ON CONFLICT (family_id, name) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(family_id)
+        .bind(names)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if added > 0 {
             applied.push(format!("家庭成员（新增 {added} 个）"));
         } else {
@@ -234,7 +222,7 @@ pub async fn import_settings(
 
     // ── Custom categories + subcategories: create missing ones (by name+type).
     if let Some(cats) = data.categories {
-        let added = import_categories(pool, user_id, family_id, cats).await?;
+        let added = import_categories(&mut tx, user_id, family_id, cats).await?;
         if added > 0 {
             applied.push(format!("自定义分类（新增 {added} 个）"));
         } else {
@@ -244,9 +232,10 @@ pub async fn import_settings(
 
     let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
 
+    tx.commit().await?;
     Ok(SettingsImportResult {
         applied,
         skipped,
@@ -254,9 +243,9 @@ pub async fn import_settings(
     })
 }
 
-/// Returns the number of categories newly created (subcategories not counted).
+/// Returns the number of categories and subcategories newly created.
 async fn import_categories(
-    pool: &PgPool,
+    pool: &mut sqlx::PgConnection,
     user_id: Uuid,
     family_id: Uuid,
     cats: Vec<CategorySettings>,
@@ -274,7 +263,7 @@ async fn import_categories(
         .bind(&name)
         .bind(&cat.r#type)
         .bind(family_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?;
 
         let category_id = match existing {
@@ -285,7 +274,7 @@ async fn import_categories(
                 )
                 .bind(family_id)
                 .bind(&cat.r#type)
-                .fetch_one(pool)
+                .fetch_one(&mut *pool)
                 .await?;
                 let id = Uuid::new_v4();
                 sqlx::query(
@@ -299,7 +288,7 @@ async fn import_categories(
                 .bind(&cat.r#type)
                 .bind(&cat.icon)
                 .bind(max_sort.unwrap_or(0) + 1)
-                .execute(pool)
+                .execute(&mut *pool)
                 .await?;
                 added += 1;
                 id
@@ -317,7 +306,7 @@ async fn import_categories(
             .bind(category_id)
             .bind(&sub_name)
             .bind(family_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *pool)
             .await?;
             if sub_exists.is_some() {
                 continue;
@@ -327,7 +316,7 @@ async fn import_categories(
             )
             .bind(category_id)
             .bind(family_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *pool)
             .await?;
             sqlx::query(
                 "INSERT INTO subcategories (id, category_id, user_id, family_id, name, icon, sort_order)
@@ -340,8 +329,9 @@ async fn import_categories(
             .bind(&sub_name)
             .bind(&sub.icon)
             .bind(max_sort.unwrap_or(0) + 1)
-            .execute(pool)
+            .execute(&mut *pool)
             .await?;
+            added += 1;
         }
     }
     Ok(added)

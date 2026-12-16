@@ -136,7 +136,7 @@ function BudgetDialog({
             </Select>
           </div>
           <div className="flex flex-col gap-1.5">
-            <Label>预算金额</Label>
+            <Label>预算金额（CNY）</Label>
             <Input
               type="number"
               inputMode="decimal"
@@ -415,7 +415,7 @@ export default function BudgetsPage() {
         <div className="flex items-center justify-between">
           <div>
             <h1 className="text-2xl font-bold tracking-tight">预算</h1>
-            <p className="text-sm text-muted-foreground">设定每月/每年的支出上限</p>
+            <p className="text-sm text-muted-foreground">按月或按年管理人民币支出，仅统计 CNY 交易</p>
           </div>
           <Button size="sm" onClick={openCreateBudget}>
             <Plus className="size-4" />

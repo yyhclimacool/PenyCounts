@@ -10,68 +10,51 @@ use crate::models::{
 
 // ── Budgets ──────────────────────────────────────────────────────────
 
-#[derive(sqlx::FromRow)]
-struct BudgetRow {
-    id: Uuid,
-    category_id: Option<Uuid>,
-    category_name: Option<String>,
-    category_icon: Option<String>,
-    amount: Decimal,
-    period: String,
-    created_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// List budgets with the actual amount spent in the current period
 /// (this month for `monthly`, this year for `yearly`).
 pub async fn list_budgets(
     pool: &PgPool,
     family_id: Uuid,
 ) -> Result<Vec<BudgetWithSpent>, AppError> {
-    let rows = sqlx::query_as::<_, BudgetRow>(
-        "SELECT b.id, b.category_id, c.name AS category_name, c.icon AS category_icon,
-                b.amount, b.period, b.created_at
+    let today = Local::now().date_naive();
+    let start = chrono::NaiveDate::from_ymd_opt(today.year(), 1, 1)
+        .ok_or_else(|| AppError::Internal("无效年份".into()))?;
+    let month = today
+        .with_day(1)
+        .ok_or_else(|| AppError::Internal("无效月份".into()))?;
+    let rows = sqlx::query_as::<_, BudgetWithSpent>(
+        "WITH spent AS (
+            SELECT category_id, SUM(amount) AS yearly,
+                SUM(amount) FILTER (WHERE date >= $3 AND date < $3::date + interval '1 month') AS monthly
+            FROM transactions
+            WHERE family_id = $1 AND type = 'expense' AND currency = 'CNY'
+              AND date >= $2 AND date < $2::date + interval '1 year'
+            GROUP BY GROUPING SETS ((category_id), ())
+         )
+         SELECT b.id, b.category_id, c.name AS category_name, c.icon AS category_icon,
+                b.amount, b.period, b.created_at, 'CNY'::text AS currency,
+                COALESCE(CASE WHEN b.period = 'monthly' THEN s.monthly ELSE s.yearly END, 0) AS spent
          FROM budgets b
          LEFT JOIN categories c ON b.category_id = c.id
+         LEFT JOIN spent s ON s.category_id IS NOT DISTINCT FROM b.category_id
          WHERE b.family_id = $1
          ORDER BY b.category_id NULLS FIRST, b.created_at",
-    )
-    .bind(family_id)
-    .fetch_all(pool)
-    .await?;
+    ).bind(family_id).bind(start).bind(month).fetch_all(pool).await?;
+    Ok(rows)
+}
 
-    let now = Local::now().date_naive();
-    let year = now.year();
-    let month = now.month() as i32;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let monthly = r.period == "monthly";
-        let spent: Decimal = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions
-             WHERE family_id = $1 AND type = 'expense'
-               AND EXTRACT(YEAR FROM date)::int4 = $2
-               AND ($3::int4 IS NULL OR EXTRACT(MONTH FROM date)::int4 = $3)
-               AND ($4::uuid IS NULL OR category_id = $4)",
-        )
-        .bind(family_id)
-        .bind(year)
-        .bind(if monthly { Some(month) } else { None })
-        .bind(r.category_id)
-        .fetch_one(pool)
-        .await?;
-
-        out.push(BudgetWithSpent {
-            id: r.id,
-            category_id: r.category_id,
-            category_name: r.category_name,
-            category_icon: r.category_icon,
-            amount: r.amount,
-            period: r.period,
-            spent,
-            created_at: r.created_at,
-        });
+async fn validate_budget_category(
+    pool: &PgPool,
+    family_id: Uuid,
+    category: Option<Uuid>,
+) -> Result<(), AppError> {
+    if let Some(id) = category {
+        let cat = super::category::get_category(pool, family_id, id).await?;
+        if cat.r#type != "expense" {
+            return Err(AppError::Validation("请选择支出分类".into()));
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn validate_period(period: &str) -> Result<(), AppError> {
@@ -90,6 +73,7 @@ pub async fn create_budget(
     req: BudgetRequest,
 ) -> Result<Budget, AppError> {
     validate_period(&req.period)?;
+    validate_budget_category(pool, family_id, req.category_id).await?;
     if req.amount < Decimal::ZERO {
         return Err(AppError::Validation("amount must be >= 0".to_string()));
     }
@@ -120,6 +104,7 @@ pub async fn update_budget(
     req: BudgetRequest,
 ) -> Result<Budget, AppError> {
     validate_period(&req.period)?;
+    validate_budget_category(pool, family_id, req.category_id).await?;
     if req.amount < Decimal::ZERO {
         return Err(AppError::Validation("amount must be >= 0".to_string()));
     }

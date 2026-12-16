@@ -12,31 +12,37 @@ import type {
 import { api } from './api';
 
 export interface MonthlyTrendParams {
+  currency?: string;
   year?: number;
 }
 
 export interface MonthlyDetailParams {
+  currency?: string;
   year: number;
   month: number;
 }
 
 export interface CategoryBreakdownParams {
+  currency?: string;
   year?: number;
   month?: number;
   type?: 'income' | 'expense';
 }
 
 export interface MemberBreakdownParams {
+  currency?: string;
   year?: number;
   month?: number;
   type?: 'income' | 'expense';
 }
 
 export interface SocialSummaryParams {
+  currency?: string;
   year?: number;
 }
 
 export interface DailyTrendParams {
+  currency?: string;
   year: number;
   month: number;
 }
@@ -85,7 +91,7 @@ export async function dailyTrend(params: DailyTrendParams): Promise<DailyTrend[]
   return data;
 }
 
-export async function yearlyTrend(): Promise<YearlyTrend[]> {
-  const { data } = await api.get<YearlyTrend[]>('/stats/yearly-trend');
+export async function yearlyTrend(currency = 'CNY'): Promise<YearlyTrend[]> {
+  const { data } = await api.get<YearlyTrend[]>('/stats/yearly-trend', { params: { currency } });
   return data;
 }

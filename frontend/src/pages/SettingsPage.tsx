@@ -1023,7 +1023,7 @@ export default function SettingsPage() {
           <DialogHeader>
             <DialogTitle>删除家庭</DialogTitle>
             <DialogDescription>
-              确定要删除「{deleteFamilyTarget?.name}」吗？该家庭下的所有数据将被永久删除，此操作不可恢复。
+              确定要删除「{deleteFamilyTarget?.name}」吗？仅可删除没有业务数据和其他成员的非默认家庭，此操作不可恢复。
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

@@ -35,8 +35,7 @@ pub async fn list_transactions(
         )
         .bind(&txn_ids)
         .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default()
+        .await?
     };
     tracing::debug!(member_count = all_members.len(), "list_transactions: loaded transaction members");
 
@@ -189,11 +188,12 @@ pub async fn import_csv(
 
 pub async fn get_transaction_members(
     State(state): State<AppState>,
-    _auth: AuthUser,
+    auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<TransactionMember>>, AppError> {
     tracing::debug!(txn_id = %id, "get_transaction_members: received request");
-    let members = services::transaction::get_transaction_members(&state.pool, id).await?;
+    let members =
+        services::transaction::get_transaction_members(&state.pool, auth.family_id, id).await?;
     tracing::debug!(txn_id = %id, count = members.len(), "get_transaction_members: returning members");
     Ok(Json(members))
 }
