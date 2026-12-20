@@ -123,6 +123,9 @@ pub async fn update_category(
         ));
     }
 
+    if existing.r#type != req.r#type {
+        return Err(AppError::Validation("不能更改分类的收支方向".into()));
+    }
     let category = sqlx::query_as::<_, Category>(
         "UPDATE categories SET name = $1, type = $2, icon = $3 WHERE id = $4 RETURNING *",
     )
@@ -141,29 +144,38 @@ pub async fn delete_category(
     family_id: Uuid,
     category_id: Uuid,
 ) -> Result<(), AppError> {
-    let existing = sqlx::query_as::<_, Category>("SELECT * FROM categories WHERE id = $1")
-        .bind(category_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Category not found".to_string()))?;
-
+    let mut tx = pool.begin().await?;
+    // Block new FK references while checking for budgets (ON DELETE CASCADE)
+    // and ledger entries. A concurrent writer must finish before this check.
+    let existing = sqlx::query_as::<_, Category>(
+        "SELECT * FROM categories WHERE id = $1 AND family_id = $2 FOR UPDATE",
+    )
+    .bind(category_id)
+    .bind(family_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("未找到可删除的自定义分类".into()))?;
     if existing.user_id.is_none() {
-        return Err(AppError::Forbidden(
-            "Cannot delete system default categories".to_string(),
-        ));
+        return Err(AppError::Forbidden("不能删除系统分类".into()));
     }
 
-    if existing.family_id != Some(family_id) {
-        return Err(AppError::Forbidden(
-            "You can only delete your own categories".to_string(),
-        ));
+    let (budgets, entries): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM budgets WHERE category_id = $1),
+                (SELECT count(*) FROM transactions WHERE category_id = $1)",
+    )
+    .bind(category_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if budgets > 0 || entries > 0 {
+        return Err(AppError::Conflict(format!(
+            "该分类关联 {budgets} 项预算和 {entries} 笔交易，请先调整关联"
+        )));
     }
-
     sqlx::query("DELETE FROM categories WHERE id = $1")
         .bind(category_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-
+    tx.commit().await?;
     Ok(())
 }
 
@@ -291,7 +303,12 @@ pub async fn delete_subcategory(
     sqlx::query("DELETE FROM subcategories WHERE id = $1")
         .bind(subcategory_id)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(|err| match err {
+            sqlx::Error::Database(ref e) if e.is_foreign_key_violation() =>
+                AppError::Conflict("该子分类仍有关联交易，请先调整关联".into()),
+            _ => err.into(),
+        })?;
 
     Ok(())
 }

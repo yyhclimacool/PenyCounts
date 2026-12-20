@@ -12,6 +12,9 @@ pub enum AppError {
     #[error("{0}")]
     Conflict(String),
 
+    #[error("家庭已切换，请刷新页面后重试")]
+    FamilyChanged,
+
     #[error("{0}")]
     Unauthorized(String),
 
@@ -31,6 +34,7 @@ pub enum AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, message) = match &self {
+            AppError::FamilyChanged => (StatusCode::CONFLICT, self.to_string()),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
@@ -48,8 +52,11 @@ impl IntoResponse for AppError {
             tracing::debug!(status = %status, error = %message, "Client error");
         }
 
-        let body = Json(serde_json::json!({ "error": message }));
-        (status, body).into_response()
+        let mut body = serde_json::json!({ "error": message });
+        if matches!(self, AppError::FamilyChanged) {
+            body["code"] = "FAMILY_CHANGED".into();
+        }
+        (status, Json(body)).into_response()
     }
 }
 

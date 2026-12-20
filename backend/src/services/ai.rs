@@ -1229,6 +1229,7 @@ pub async fn report_stream(
         let mut buf: Vec<u8> = Vec::new();
         let mut thinking = false;
         let mut finished = false;
+        let mut complete = false;
 
         while !finished {
             let lines = match body.next().await {
@@ -1238,7 +1239,7 @@ pub async fn report_stream(
                 }
                 Some(Err(e)) => {
                     yield Ok(Event::default().event("error").data(describe_request_error(&e)));
-                    break;
+                    return;
                 }
                 None => {
                     finished = true;
@@ -1248,14 +1249,24 @@ pub async fn report_stream(
             for line in lines {
                 let Some(data) = sse_data(&line) else { continue };
                 if data == "[DONE]" {
+                    complete = true;
                     finished = true;
                     break;
                 }
-                let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+                let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                    yield Ok(Event::default().event("error").data("报告响应格式错误"));
+                    return;
+                };
                 if let Some(err) = provider_error(&chunk) {
                     yield Ok(Event::default().event("error").data(format!("LLM API 错误: {err}")));
-                    finished = true;
-                    break;
+                    return;
+                }
+                if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
+                    if reason != "stop" {
+                        yield Ok(Event::default().event("error").data("模型未完整生成报告"));
+                        return;
+                    }
+                    complete = true;
                 }
                 let delta = &chunk["choices"][0]["delta"];
                 let reasoning = delta["reasoning_content"]
@@ -1274,7 +1285,11 @@ pub async fn report_stream(
             }
         }
 
-        yield Ok(Event::default().event("done").data("[DONE]"));
+        if complete {
+            yield Ok(Event::default().event("done").data("[DONE]"));
+        } else {
+            yield Ok(Event::default().event("error").data("报告生成中断，请重试"));
+        }
     };
 
     Ok(stream)

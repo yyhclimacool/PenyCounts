@@ -1,7 +1,6 @@
 //! Tools the AI bookkeeping agent can call: JSON schemas and execution.
 
 use std::collections::{BTreeMap, HashMap};
-use std::str::FromStr;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime};
 use rust_decimal::Decimal;
@@ -278,19 +277,27 @@ fn arg_amount(args: &Value, key: &str) -> Result<Option<Decimal>, String> {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
-        Some(Value::String(s)) => s
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-            .collect(),
-        Some(other) => return Err(format!("{key} 必须是数字，收到 {other}")),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        _ => return Err(format!("{key} 必须是数字")),
     };
-    let value = Decimal::from_str(&raw)
-        .or_else(|_| Decimal::from_scientific(&raw))
-        .map_err(|_| format!("{key} 不是有效金额：{raw}"))?;
-    let amount = value.abs().round_dp(2);
-    if amount.is_zero() {
-        return Err(format!("{key} 必须大于 0"));
+    // Only strip known decorations around a single number. Removing arbitrary
+    // non-digits would concatenate expressions such as "12元+3元" into 123.
+    let text = raw.strip_prefix(['¥', '￥', '$']).unwrap_or(&raw).trim();
+    let text = text.strip_suffix('元').unwrap_or(text).trim();
+    let (whole, fraction) = text.split_once('.').map_or((text, None), |(w, f)| (w, Some(f)));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    if !digits(first)
+        || (whole.contains(',') && first.len() > 3)
+        || !groups.all(|g| g.len() == 3 && digits(g))
+        || fraction.is_some_and(|f| !digits(f))
+    {
+        return Err(format!("{key} 请提供单个正数金额"));
     }
+    let amount = Decimal::from_str_exact(&text.replace(',', ""))
+        .map_err(|_| format!("{key} 不是有效金额"))?;
+    transaction::validate_amount(amount).map_err(|e| e.to_string())?;
     Ok(Some(amount))
 }
 
@@ -1540,7 +1547,10 @@ mod tests {
         let args = json!({ "a": 164.98, "b": "1,000元", "c": -50, "d": 0, "e": "" });
         assert_eq!(arg_amount(&args, "a").unwrap(), Some(Decimal::new(16498, 2)));
         assert_eq!(arg_amount(&args, "b").unwrap(), Some(Decimal::from(1000)));
-        assert_eq!(arg_amount(&args, "c").unwrap(), Some(Decimal::from(50)));
+        assert!(arg_amount(&args, "c").is_err());
+        for value in ["12元+3元", "1e3", "10.005", "1,20", "-0.01", "1.2.3", "10000000000000"] {
+            assert!(arg_amount(&json!({"amount": value}), "amount").is_err(), "{value}");
+        }
         assert!(arg_amount(&args, "d").is_err());
         assert_eq!(arg_amount(&args, "e").unwrap(), None);
         assert_eq!(arg_amount(&args, "missing").unwrap(), None);

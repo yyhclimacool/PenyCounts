@@ -27,7 +27,7 @@ pub async fn list_budgets(
             SELECT category_id, SUM(amount) AS yearly,
                 SUM(amount) FILTER (WHERE date >= $3 AND date < $3::date + interval '1 month') AS monthly
             FROM transactions
-            WHERE family_id = $1 AND type = 'expense' AND currency = 'CNY'
+            WHERE family_id = $1 AND type = 'expense' AND currency = 'CNY' AND date <= $4
               AND date >= $2 AND date < $2::date + interval '1 year'
             GROUP BY GROUPING SETS ((category_id), ())
          )
@@ -39,7 +39,7 @@ pub async fn list_budgets(
          LEFT JOIN spent s ON s.category_id IS NOT DISTINCT FROM b.category_id
          WHERE b.family_id = $1
          ORDER BY b.category_id NULLS FIRST, b.created_at",
-    ).bind(family_id).bind(start).bind(month).fetch_all(pool).await?;
+    ).bind(family_id).bind(start).bind(month).bind(today).fetch_all(pool).await?;
     Ok(rows)
 }
 
@@ -74,8 +74,8 @@ pub async fn create_budget(
 ) -> Result<Budget, AppError> {
     validate_period(&req.period)?;
     validate_budget_category(pool, family_id, req.category_id).await?;
-    if req.amount < Decimal::ZERO {
-        return Err(AppError::Validation("amount must be >= 0".to_string()));
+    if !req.amount.is_zero() {
+        super::transaction::validate_amount(req.amount)?;
     }
 
     let budget = sqlx::query_as::<_, Budget>(
@@ -105,8 +105,8 @@ pub async fn update_budget(
 ) -> Result<Budget, AppError> {
     validate_period(&req.period)?;
     validate_budget_category(pool, family_id, req.category_id).await?;
-    if req.amount < Decimal::ZERO {
-        return Err(AppError::Validation("amount must be >= 0".to_string()));
+    if !req.amount.is_zero() {
+        super::transaction::validate_amount(req.amount)?;
     }
 
     let budget = sqlx::query_as::<_, Budget>(
@@ -120,7 +120,12 @@ pub async fn update_budget(
     .bind(budget_id)
     .bind(family_id)
     .fetch_optional(pool)
-    .await?
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::Database(ref e) if e.is_unique_violation() =>
+            AppError::Conflict("该分类在所选周期已有预算".into()),
+        _ => err.into(),
+    })?
     .ok_or_else(|| AppError::NotFound("Budget not found".to_string()))?;
 
     Ok(budget)
