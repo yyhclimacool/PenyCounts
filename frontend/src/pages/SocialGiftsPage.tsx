@@ -135,11 +135,11 @@ export default function SocialGiftsPage() {
     } finally {
       setLoading(false);
     }
-  }, [page, filterType, addToast, socialGiftsRev]);
+  }, [page, filterType, addToast]);
 
   useEffect(() => {
     fetchGifts();
-  }, [fetchGifts]);
+  }, [fetchGifts, socialGiftsRev]);
 
   useEffect(() => {
     let cancelled = false;
@@ -239,7 +239,6 @@ export default function SocialGiftsPage() {
       savePersisted(LAST_GIFT_DATE_KEY, form.date);
 
       setDialogOpen(false);
-      fetchGifts();
       useDataStore.getState().invalidateSocialGifts();
       // New gifts and edits to linked ones write the ledger too.
       if (!editingGift || editingGift.transaction_id) {
@@ -261,7 +260,6 @@ export default function SocialGiftsPage() {
       addToast({ title: '记录已删除' });
       setDeleteDialogOpen(false);
       setDeletingId(null);
-      fetchGifts();
       useDataStore.getState().invalidateSocialGifts();
       if (deletingGift?.transaction_id) {
         useDataStore.getState().invalidateTransactions();

@@ -1,8 +1,13 @@
 import { CurrencySelect } from '@/components/CurrencySelect';
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import dayjs from 'dayjs';
-import ReactECharts from 'echarts-for-react';
-import * as echarts from 'echarts';
+import ReactECharts from 'echarts-for-react/esm/core';
+import * as echarts from 'echarts/core';
+import { BarChart, GaugeChart, HeatmapChart, PieChart, SankeyChart } from 'echarts/charts';
+import { CalendarComponent, GridComponent, LegendComponent, TooltipComponent, VisualMapComponent } from 'echarts/components';
+import { UniversalTransition, LabelLayout } from 'echarts/features';
+import { CanvasRenderer } from 'echarts/renderers';
+import { useRequest } from '@/hooks/useRequest';
 import {
   ChevronLeft,
   ChevronRight,
@@ -41,10 +46,6 @@ import * as statsService from '@/services/stats';
 import { useDataStore } from '@/stores/dataStore';
 import type {
   MonthlyTrend,
-  CategoryBreakdown,
-  MemberBreakdown,
-  SocialSummary,
-  SubcategoryBreakdown,
   DailyTrend,
   YearlyTrend,
   DailyHeatmap,
@@ -58,10 +59,14 @@ import { InsightsHeader } from '@/components/insights/InsightsHeader';
 import { StreakCard } from '@/components/streak/StreakCard';
 import { TransactionListDialog } from '@/components/TransactionListDialog';
 
+echarts.use([
+  BarChart, GaugeChart, HeatmapChart, PieChart, SankeyChart, CalendarComponent,
+  GridComponent, LegendComponent, TooltipComponent, VisualMapComponent,
+  UniversalTransition, LabelLayout, CanvasRenderer,
+]);
 
 const INCOME_COLOR = '#10B981';
 const EXPENSE_COLOR = '#EF4444';
-const BALANCE_COLOR = '#0062FF';
 
 const CATEGORY_PALETTE = [
   '#0062FF', '#8B5CF6', '#EC4899', '#F59E0B', '#10B981',
@@ -81,13 +86,20 @@ function daysInMonth(year: number, month: number): number {
   return new Date(year, month, 0).getDate();
 }
 
-function tooltipFormatter(params: any, currency: string): string {
+interface AxisPoint {
+  axisValue: string;
+  color: string;
+  seriesName: string;
+  value: number;
+}
+
+function tooltipFormatter(params: AxisPoint | AxisPoint[], currency: string): string {
   const items = Array.isArray(params) ? params : [params];
   let html = '';
   if (items[0]?.axisValue != null) {
     html += `<div style="font-weight:500;margin-bottom:4px">${items[0].axisValue}</div>`;
   }
-  items.forEach((item: any) => {
+  items.forEach((item: AxisPoint) => {
     html += `<div style="display:flex;align-items:center;gap:6px;line-height:1.8"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${item.color}"></span><span style="color:#6b7280">${item.seriesName}:</span><span style="font-weight:500">${formatCurrency(item.value, currency)}</span></div>`;
   });
   return html;
@@ -285,7 +297,7 @@ function MonthlyDrilldownChart({
           trigger: 'axis',
           axisPointer: { type: 'none' },
           ...TOOLTIP_STYLE,
-          formatter: (params: any) => {
+          formatter: (params: AxisPoint | AxisPoint[]) => {
             const items = Array.isArray(params) ? params : [params];
             const p = items[0];
             const raw = p?.value;
@@ -362,11 +374,6 @@ function MonthlyDrilldownChart({
     [drill, buildOption, rootOption],
   );
 
-  // Year / type / data change → snap back to the monthly root level.
-  useEffect(() => {
-    setDrill(null);
-  }, [year, type, data]);
-
   const goToMonth = useCallback(
     async (m: number) => {
       const daily = await statsService
@@ -386,7 +393,7 @@ function MonthlyDrilldownChart({
   const goBack = useCallback(() => setDrill(null), []);
 
   const handleClick = useCallback(
-    (params: any) => {
+    (params: { componentType: string; data?: { groupId?: string }; dataIndex: number }) => {
       if (params.componentType !== 'series') return;
       if (drill == null) {
         const groupId = params.data?.groupId;
@@ -425,7 +432,7 @@ function MonthlyDrilldownChart({
       ) : (
         <Card>
           <CardContent className="pt-6">
-            <ReactECharts
+            <ReactECharts echarts={echarts}
               option={option}
               style={{ height: 320 }}
               notMerge
@@ -446,8 +453,12 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
   const transactionsRev = useDataStore((s) => s.transactionsRev);
 
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
-  const [monthlyData, setMonthlyData] = useState<MonthlyTrend[]>([]);
-  const [monthlyLoading, setMonthlyLoading] = useState(true);
+  const monthly = useRequest(
+    useCallback(() => statsService.monthlyTrend({ currency, year }), [currency, year]),
+    transactionsRev,
+  );
+  const monthlyData = monthly.data ?? [];
+  const monthlyLoading = monthly.loading;
 
   // Yearly totals power the overview cards (year-over-year comparison).
   const [yearlyData, setYearlyData] = useState<YearlyTrend[]>([]);
@@ -464,17 +475,6 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
       .dailyHeatmap({ currency, year })
       .then((d) => !cancelled && setHeatmapData(d))
       .catch(() => !cancelled && setHeatmapData([]));
-    return () => { cancelled = true; };
-  }, [year, transactionsRev, currency]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setMonthlyLoading(true);
-    statsService
-      .monthlyTrend({ currency, year })
-      .then((d) => !cancelled && setMonthlyData(d))
-      .catch(() => !cancelled && setMonthlyData([]))
-      .finally(() => !cancelled && setMonthlyLoading(false));
     return () => { cancelled = true; };
   }, [year, transactionsRev, currency]);
 
@@ -520,7 +520,7 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
     const label = heatmapType === 'expense' ? '支出' : '收入';
     return {
       tooltip: {
-        formatter: (params: any) => {
+        formatter: (params: { value: [string, number] }) => {
           const val = params.value?.[1] ?? 0;
           return `${params.value?.[0]}<br/>${label}: ${formatCurrency(val, currency)}`;
         },
@@ -696,6 +696,7 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
         </div>
       ) : (
         <MonthlyDrilldownChart
+          key={[year, viewType, transactionsRev].join('-')}
           currency={currency}
           year={year}
           type={viewType}
@@ -737,12 +738,12 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
             {heatmapChartData.length === 0 ? (
               <EmptyState message="该年度暂无数据" />
             ) : (
-              <ReactECharts
+              <ReactECharts echarts={echarts}
                 option={heatmapOption}
                 style={{ height: 200 }}
                 notMerge
                 onEvents={{
-                  click: (params: any) => {
+                  click: (params: { value: [string, number] }) => {
                     const date = params.value?.[0];
                     if (date) setClickedDate(date);
                   },
@@ -761,7 +762,7 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
         </h2>
         <Card>
           <CardContent className="pt-6">
-            <ReactECharts option={gaugeOption} style={{ height: 220 }} notMerge />
+            <ReactECharts echarts={echarts} option={gaugeOption} style={{ height: 220 }} notMerge />
           </CardContent>
         </Card>
       </div>
@@ -798,29 +799,15 @@ function OverviewTab({ year, currency }: { year: number; currency: string }) {
 function CategoryBreakdownTab({ year, currency }: { year: number; currency: string }) {
   const [month, setMonth] = useState('all');
   const [type, setType] = useState<'expense' | 'income'>('expense');
-  const [data, setData] = useState<CategoryBreakdown[]>([]);
-  const [subData, setSubData] = useState<SubcategoryBreakdown[]>([]);
-  const [loading, setLoading] = useState(true);
   const transactionsRev = useDataStore((s) => s.transactionsRev);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
+  const { data: breakdown, loading } = useRequest(useCallback(() => {
     const params = { currency, year, type, ...(month !== 'all' && { month: Number(month) }) };
-    Promise.all([
+    return Promise.all([
       statsService.categoryBreakdown(params),
       statsService.subcategoryBreakdown(params),
-    ])
-      .then(([catData, subcatData]) => {
-        if (!cancelled) {
-          setData(catData);
-          setSubData(subcatData);
-        }
-      })
-      .catch(() => { if (!cancelled) { setData([]); setSubData([]); } })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [year, month, type, transactionsRev, currency]);
+    ]);
+  }, [currency, year, type, month]), transactionsRev);
+  const [data, subData] = useMemo(() => breakdown ?? [[], []], [breakdown]);
 
   const [clickedCategory, setClickedCategory] = useState<{ id: string; name: string } | null>(null);
 
@@ -880,7 +867,7 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
     tooltip: {
       trigger: 'axis',
       ...TOOLTIP_STYLE,
-      formatter: (params: unknown) => tooltipFormatter(params, currency),
+      formatter: (params: AxisPoint | AxisPoint[]) => tooltipFormatter(params, currency),
     },
     grid: { left: 110, right: 80, top: 8, bottom: 8 },
     xAxis: {
@@ -912,7 +899,7 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
           position: 'right',
           fontSize: 11,
           color: '#64748b',
-          formatter: (params: any) => {
+          formatter: (params: { dataIndex: number }) => {
             const idx = barData.length - 1 - params.dataIndex;
             return `${barData[idx]?.percentage.toFixed(1)}%`;
           },
@@ -968,7 +955,7 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
       tooltip: {
         trigger: 'item',
         triggerOn: 'mousemove',
-        formatter: (params: any) => {
+        formatter: (params: { dataType: string; data: { source: string; target: string; value: number }; name: string; value: number }) => {
           if (params.dataType === 'edge') {
             return `${params.data.source} → ${params.data.target}<br/>金额: ${formatCurrency(params.data.value, currency)}`;
           }
@@ -1042,12 +1029,12 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
         <>
           <Card>
             <CardContent className="pt-6">
-              <ReactECharts
+              <ReactECharts echarts={echarts}
                 option={pieOption}
                 style={{ height: 300 }}
                 notMerge
                 onEvents={{
-                  click: (params: any) => {
+                  click: (params: { dataIndex: number }) => {
                     const item = pieData[params.dataIndex];
                     if (item) setClickedCategory({ id: item.id, name: item.name });
                   },
@@ -1061,12 +1048,12 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
               <CardTitle className="text-base">分类排名</CardTitle>
             </CardHeader>
             <CardContent>
-              <ReactECharts
+              <ReactECharts echarts={echarts}
                 option={barOption}
                 style={{ height: Math.max(180, barData.length * 44) }}
                 notMerge
                 onEvents={{
-                  click: (params: any) => {
+                  click: (params: { dataIndex: number }) => {
                     const idx = barData.length - 1 - params.dataIndex;
                     const item = barData[idx];
                     if (item) setClickedCategory({ id: item.id, name: item.rawName });
@@ -1082,7 +1069,7 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
                 <CardTitle className="text-base">分类流向</CardTitle>
               </CardHeader>
               <CardContent>
-                <ReactECharts
+                <ReactECharts echarts={echarts}
                   option={sankeyOption}
                   style={{ height: Math.max(400, sorted.length * 50) }}
                   notMerge
@@ -1116,25 +1103,10 @@ function CategoryBreakdownTab({ year, currency }: { year: number; currency: stri
 function MemberAnalysisTab({ year, currency }: { year: number; currency: string }) {
   const [month, setMonth] = useState('all');
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
-  const [data, setData] = useState<MemberBreakdown[]>([]);
-  const [loading, setLoading] = useState(true);
   const transactionsRev = useDataStore((s) => s.transactionsRev);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    statsService
-      .memberBreakdown({
-        currency,
-        year,
-        ...(month !== 'all' && { month: Number(month) }),
-        type: viewType,
-      })
-      .then((d) => !cancelled && setData(d))
-      .catch(() => !cancelled && setData([]))
-      .finally(() => !cancelled && setLoading(false));
-    return () => { cancelled = true; };
-  }, [year, month, viewType, transactionsRev, currency]);
+  const { data = [], loading } = useRequest(useCallback(() => statsService.memberBreakdown({
+    currency, year, type: viewType, ...(month !== 'all' && { month: Number(month) }),
+  }), [currency, year, month, viewType]), transactionsRev);
 
   const sorted = [...data].sort(
     (a, b) => parseFloat(b.total) - parseFloat(a.total),
@@ -1165,7 +1137,7 @@ function MemberAnalysisTab({ year, currency }: { year: number; currency: string 
       tooltip: {
         trigger: 'axis',
         ...TOOLTIP_STYLE,
-        formatter: (params: unknown) => tooltipFormatter(params, currency),
+        formatter: (params: AxisPoint | AxisPoint[]) => tooltipFormatter(params, currency),
       },
       grid: { left: 80, right: 140, top: 8, bottom: 8 },
       xAxis: {
@@ -1200,7 +1172,7 @@ function MemberAnalysisTab({ year, currency }: { year: number; currency: string 
             position: 'right',
             fontSize: 11,
             color: '#64748b',
-            formatter: (params: any) => {
+            formatter: (params: { dataIndex: number }) => {
               const idx = barData.length - 1 - params.dataIndex;
               const d = barData[idx];
               if (!d) return '';
@@ -1226,7 +1198,7 @@ function MemberAnalysisTab({ year, currency }: { year: number; currency: string 
       ) : (
         <Card>
           <CardContent className="pt-6">
-            <ReactECharts
+            <ReactECharts echarts={echarts}
               option={barOption}
               style={{ height: Math.max(180, barData.length * 52) }}
               notMerge
@@ -1244,8 +1216,6 @@ function MemberAnalysisTab({ year, currency }: { year: number; currency: string 
 
 function SocialGiftsTab({ year, currency }: { year: number; currency: string }) {
   const [viewType, setViewType] = useState<'expense' | 'income'>('expense');
-  const [data, setData] = useState<SocialSummary[]>([]);
-  const [loading, setLoading] = useState(true);
   const [clickedPerson, setClickedPerson] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<'name' | 'given' | 'received' | 'net'>('net');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -1271,16 +1241,12 @@ function SocialGiftsTab({ year, currency }: { year: number; currency: string }) 
     );
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    statsService
-      .socialSummary({ currency, year })
-      .then((d) => !cancelled && setData(d))
-      .catch(() => !cancelled && setData([]))
-      .finally(() => !cancelled && setLoading(false));
-    return () => { cancelled = true; };
-  }, [year, transactionsRev, socialGiftsRev, currency]);
+  const summary = useRequest(
+    useCallback(() => statsService.socialSummary({ currency, year }), [currency, year]),
+    [transactionsRev, socialGiftsRev].join('/'),
+  );
+  const data = useMemo(() => summary.data ?? [], [summary.data]);
+  const loading = summary.loading;
 
   const showGiven = viewType === 'expense';
 
@@ -1337,7 +1303,7 @@ function SocialGiftsTab({ year, currency }: { year: number; currency: string }) 
         trigger: 'axis',
         axisPointer: { type: 'none' },
         ...TOOLTIP_STYLE,
-        formatter: (params: any) => {
+        formatter: (params: AxisPoint | AxisPoint[]) => {
           const items = Array.isArray(params) ? params : [params];
           const p = items[0];
           const raw = p?.value;
@@ -1431,12 +1397,12 @@ function SocialGiftsTab({ year, currency }: { year: number; currency: string }) 
 
           <Card>
             <CardContent className="pt-6">
-              <ReactECharts
+              <ReactECharts echarts={echarts}
                 option={socialBarOption}
                 style={{ height: 350 }}
                 notMerge
                 onEvents={{
-                  click: (params: any) => {
+                  click: (params: { componentType: string; name: string }) => {
                     if (params.componentType !== 'series') return;
                     const name = params.name as string;
                     if (name) setClickedPerson(name);
@@ -1539,7 +1505,7 @@ function SocialGiftsTab({ year, currency }: { year: number; currency: string }) 
               startDate={`${year}-01-01`}
               endDate={`${year}-12-31`}
               memberName={clickedPerson}
-              categoryNameContains="人情"
+              socialOnly
             />
           )}
         </>

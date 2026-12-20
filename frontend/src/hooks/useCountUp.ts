@@ -18,9 +18,11 @@ export function useCountUp(target: number, durationMs = 800): number {
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (reduced || !Number.isFinite(from) || !Number.isFinite(to)) {
-      valueRef.current = to;
-      setValue(to);
-      return;
+      const frame = requestAnimationFrame(() => {
+        valueRef.current = to;
+        setValue(to);
+      });
+      return () => cancelAnimationFrame(frame);
     }
 
     let raf = 0;

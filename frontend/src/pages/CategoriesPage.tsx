@@ -11,9 +11,6 @@ import {
 } from 'lucide-react';
 import {
   Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
 } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -79,22 +76,16 @@ export default function CategoriesPage() {
 
   const [submitting, setSubmitting] = useState(false);
 
-  const fetchCategories = async () => {
-    try {
-      const data = await categoriesService.getAll();
-      setCategories(data);
-    } catch {
-      addToast({ title: '加载分类失败', variant: 'destructive' });
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const categoriesRev = useDataStore((s) => s.categoriesRev);
 
   useEffect(() => {
-    fetchCategories();
-  }, [categoriesRev]);
+    let active = true;
+    categoriesService.getAll()
+      .then((data) => { if (active) setCategories(data); })
+      .catch(() => { if (active) addToast({ title: '加载分类失败', variant: 'destructive' }); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [categoriesRev, addToast]);
 
   const expenseCategories = useMemo(
     () => categories.filter((c) => c.type === 'expense'),
@@ -145,6 +136,7 @@ export default function CategoriesPage() {
     try {
       if (editingCategory) {
         await categoriesService.update(editingCategory.id, {
+          type: editingCategory.type,
           name: catForm.name.trim(),
           icon: catForm.icon,
         });
@@ -158,7 +150,6 @@ export default function CategoriesPage() {
         addToast({ title: '分类已添加' });
       }
       setCatDialogOpen(false);
-      fetchCategories();
       useDataStore.getState().invalidateCategories();
     } catch {
       addToast({ title: '操作失败', variant: 'destructive' });
@@ -176,7 +167,6 @@ export default function CategoriesPage() {
     try {
       if (editingSubcategory) {
         await categoriesService.updateSubcategory(
-          parentCategoryId,
           editingSubcategory.id,
           { name: subForm.name.trim(), icon: subForm.icon },
         );
@@ -189,7 +179,6 @@ export default function CategoriesPage() {
         addToast({ title: '子分类已添加' });
       }
       setSubDialogOpen(false);
-      fetchCategories();
       useDataStore.getState().invalidateCategories();
     } catch {
       addToast({ title: '操作失败', variant: 'destructive' });
@@ -205,18 +194,15 @@ export default function CategoriesPage() {
       if (deletingItem.type === 'category') {
         await categoriesService.deleteCategory(deletingItem.id);
       } else {
-        await categoriesService.deleteSubcategory(
-          deletingItem.parentId!,
-          deletingItem.id,
-        );
+        await categoriesService.deleteSubcategory(deletingItem.id);
       }
       addToast({ title: `"${deletingItem.name}" 已删除` });
       setDeleteDialogOpen(false);
       setDeletingItem(null);
-      fetchCategories();
       useDataStore.getState().invalidateCategories();
-    } catch {
-      addToast({ title: '删除失败', variant: 'destructive' });
+    } catch (err) {
+      const reason = (err as { response?: { data?: { error?: string } } }).response?.data?.error;
+      addToast({ title: reason ?? '删除失败', variant: 'destructive' });
     } finally {
       setSubmitting(false);
     }
@@ -593,7 +579,7 @@ export default function CategoriesPage() {
               确定要删除"{deletingItem?.name}
               "吗？此操作不可撤销。
               {deletingItem?.type === 'category' &&
-                '关联的子分类也将被删除。'}
+                '关联的子分类也将被删除。有关联交易或预算时无法删除。'}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

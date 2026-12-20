@@ -2,6 +2,7 @@ import type { PaginatedResponse, Transaction } from '@/types';
 import { api } from './api';
 
 export interface TransactionListFilters {
+  social_only?: boolean;
   currency?: string;
   type?: 'income' | 'expense';
   category_id?: string;
@@ -44,9 +45,11 @@ export interface UpdateTransactionPayload {
 
 export async function list(
   filters?: TransactionListFilters,
+  signal?: AbortSignal,
 ): Promise<PaginatedResponse<Transaction>> {
   const { data } = await api.get<PaginatedResponse<Transaction>>('/transactions', {
     params: filters,
+    signal,
   });
   return data;
 }
@@ -77,8 +80,10 @@ export interface ImportResult {
   errors: string[];
 }
 
-export async function importCsv(content: string): Promise<ImportResult> {
-  const { data } = await api.post<ImportResult>('/transactions/import', { content });
+export async function importCsv(file: File): Promise<ImportResult> {
+  const { data } = await api.post<ImportResult>('/transactions/import', file, {
+    headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+  });
   return data;
 }
 
