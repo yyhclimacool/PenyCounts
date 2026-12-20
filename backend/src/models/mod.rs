@@ -307,6 +307,7 @@ pub struct ImportCsvRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TransactionFilter {
+    pub social_only: Option<bool>,
     pub currency: Option<String>,
     pub start_date: Option<NaiveDate>,
     pub end_date: Option<NaiveDate>,
@@ -645,6 +646,9 @@ pub struct LlmConfigSettings {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CategorySettings {
+    /// Missing in older exports, which matched both custom and system parents.
+    #[serde(default)]
+    pub system: Option<bool>,
     pub name: String,
     pub r#type: String,
     pub icon: String,

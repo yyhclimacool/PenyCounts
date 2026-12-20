@@ -101,6 +101,7 @@ async fn export_custom_categories(
     for cat in categories {
         let subs = by_parent.remove(&cat.id).unwrap_or_default();
         result.push(CategorySettings {
+            system: Some(cat.user_id.is_none()),
             name: cat.name,
             r#type: cat.r#type,
             icon: cat.icon,
@@ -258,16 +259,23 @@ async fn import_categories(
         }
         // Match an existing accessible category (system default or this family's).
         let existing: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM categories WHERE name = $1 AND type = $2 AND (user_id IS NULL OR family_id = $3) LIMIT 1",
+            "SELECT id FROM categories WHERE name = $1 AND type = $2
+             AND (user_id IS NULL OR family_id = $3)
+             AND ($4::bool IS NULL OR (user_id IS NULL) = $4)
+             ORDER BY user_id NULLS FIRST, id LIMIT 1",
         )
         .bind(&name)
         .bind(&cat.r#type)
         .bind(family_id)
+        .bind(cat.system)
         .fetch_optional(&mut *pool)
         .await?;
 
         let category_id = match existing {
             Some((id,)) => id,
+            None if cat.system == Some(true) => {
+                return Err(AppError::Validation(format!("缺少系统分类 {name}")));
+            }
             None => {
                 let max_sort: Option<i32> = sqlx::query_scalar(
                     "SELECT MAX(sort_order) FROM categories WHERE (user_id IS NULL OR family_id = $1) AND type = $2",
@@ -301,7 +309,7 @@ async fn import_categories(
                 continue;
             }
             let sub_exists: Option<(Uuid,)> = sqlx::query_as(
-                "SELECT id FROM subcategories WHERE category_id = $1 AND name = $2 AND (user_id IS NULL OR family_id = $3) LIMIT 1",
+                "SELECT id FROM subcategories WHERE category_id = $1 AND name = $2 AND family_id = $3 LIMIT 1",
             )
             .bind(category_id)
             .bind(&sub_name)
