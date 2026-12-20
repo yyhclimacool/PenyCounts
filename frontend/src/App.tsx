@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Routes, Route, Navigate } from 'react-router';
 
-import { useAuthStore } from '@/stores/authStore';
+import { AUTH_TOKEN_KEY, useAuthStore } from '@/stores/authStore';
 import { getMe } from '@/services/auth';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Toaster } from '@/components/ui/toast';
@@ -18,9 +18,11 @@ const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const user = useAuthStore((s) => s.user);
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
+  if (!user) return <PageLoader />;
   return children;
 }
 
@@ -45,14 +47,39 @@ export default function App() {
   const user = useAuthStore((s) => s.user);
   const setUser = useAuthStore((s) => s.setUser);
 
+  const [failedToken, setFailedToken] = useState<string | null>(null);
+  const familyChanged = useAuthStore((s) => s.familyChanged);
   useEffect(() => {
-    if (token && !user) {
-      getMe().then(setUser).catch(() => {});
-    }
+    if (!token || user) return;
+    let active = true;
+    getMe().then((profile) => {
+      if (active) setUser(profile);
+    }).catch(() => {
+      if (active) setFailedToken(token);
+    });
+    return () => { active = false; };
   }, [token, user, setUser]);
+
+  useEffect(() => {
+    const syncLogin = (event: StorageEvent) => {
+      if (event.key === AUTH_TOKEN_KEY && event.newValue !== token) window.location.reload();
+    };
+    window.addEventListener('storage', syncLogin);
+    return () => window.removeEventListener('storage', syncLogin);
+  }, [token]);
+
+  if (token && !user && failedToken === token) {
+    return <button onClick={() => window.location.reload()}>加载账户失败，点击重试</button>;
+  }
 
   return (
     <>
+      {familyChanged && (
+        <div role="alert" className="fixed inset-x-0 top-0 z-[100] bg-destructive p-3 text-center text-white">
+          当前家庭已在其他页面切换。请先复制未保存的内容，再
+          <button className="underline" onClick={() => window.location.reload()}>刷新页面</button>
+        </div>
+      )}
       <Suspense fallback={<PageLoader />}>
         <Routes>
           <Route
@@ -75,7 +102,7 @@ export default function App() {
           <Route
             element={
               <RequireAuth>
-                <AppLayout />
+                <AppLayout key={[user?.id, user?.default_family_id].join("/")} />
               </RequireAuth>
             }
           >

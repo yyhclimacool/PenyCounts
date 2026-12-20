@@ -1,7 +1,21 @@
 import axios from 'axios';
 import { logger } from '@/utils/logger';
 
-export const AUTH_TOKEN_KEY = 'penycounts_token';
+import { AUTH_TOKEN_KEY, useAuthStore } from '@/stores/authStore';
+
+export function sessionHeaders(): Record<string, string> {
+  const { token, user } = useAuthStore.getState();
+  return {
+    ...(token && { Authorization: `Bearer ${token}` }),
+    ...(user?.default_family_id && { 'X-Family-Id': user.default_family_id }),
+  };
+}
+
+export function checkFamilyConflict(status: number, code?: string, authorization?: string) {
+  if (status === 409 && code === 'FAMILY_CHANGED' && authorization === sessionHeaders().Authorization) {
+    useAuthStore.setState({ familyChanged: true });
+  }
+}
 
 const baseURL = import.meta.env.VITE_API_URL ?? '/api';
 
@@ -13,10 +27,7 @@ export const api = axios.create({
 });
 
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem(AUTH_TOKEN_KEY);
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
+  config.headers.set(sessionHeaders());
 
   const method = (config.method ?? 'get').toUpperCase();
   const url = `${config.baseURL ?? ''}${config.url ?? ''}`;
@@ -25,7 +36,7 @@ api.interceptors.request.use((config) => {
   (config as unknown as Record<string, unknown>)._startTime = Date.now();
 
   return config;
-});
+}, undefined, { synchronous: true });
 
 api.interceptors.response.use(
   (response) => {
@@ -49,8 +60,12 @@ api.interceptors.response.use(
 
     logger.error('API', `← ${status} ${method} ${url} (${duration}ms): ${message}`);
 
-    if (error.response?.status === 401) {
-      localStorage.removeItem(AUTH_TOKEN_KEY);
+    const current = config?.headers?.Authorization === sessionHeaders().Authorization;
+    checkFamilyConflict(status, error.response?.data?.code, config?.headers?.Authorization);
+    if (current && status === 401 && config?.headers?.Authorization) {
+      if (localStorage.getItem(AUTH_TOKEN_KEY) === useAuthStore.getState().token) {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+      }
       if (typeof window !== 'undefined' && !window.location.pathname.endsWith('/login')) {
         window.location.assign('/login');
       }

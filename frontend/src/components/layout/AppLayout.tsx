@@ -25,7 +25,8 @@ const LAST_ROUTE_KEY = 'app:lastRoute';
 
 export function AppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { isOpen: chatOpen, setOpen: setChatOpen } = useChatStore();
+  const chatOpen = useChatStore((state) => state.isOpen);
+  const setChatOpen = useChatStore((state) => state.setOpen);
   const { user } = useAuthStore();
 
   const location = useLocation();

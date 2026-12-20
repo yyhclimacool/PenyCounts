@@ -21,7 +21,7 @@ import {
 import { useToast } from '@/hooks/useToast';
 import { usePersistentState } from '@/hooks/usePersistentState';
 import { useAuthStore } from '@/stores/authStore';
-import type { AiReportSummary } from '@/types';
+import type { AiReport, AiReportSummary } from '@/types';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import {
@@ -125,19 +125,21 @@ export default function ReportPage() {
   const user = useAuthStore((s) => s.user);
   const now = useMemo(() => new Date(), []);
 
-  // Persisted across navigation so the report survives tab switches.
-  const [period, setPeriod] = usePersistentState<Period>('report:period', 'monthly');
-  const [year, setYear] = usePersistentState('report:year', now.getFullYear());
-  const [month, setMonth] = usePersistentState('report:month', now.getMonth() + 1);
-  const [report, setReport] = usePersistentState('report:content', '');
-  const [hasRun, setHasRun] = usePersistentState('report:hasRun', false);
-
+  // Keep selectors only. Bodies are always read from the current family's archive.
+  const scope = ['report', user?.id, user?.default_family_id].join(':');
+  const [period, setPeriod] = usePersistentState<Period>(scope + ':period', 'monthly');
+  const [year, setYear] = usePersistentState(scope + ':year', now.getFullYear());
+  const [month, setMonth] = usePersistentState(scope + ':month', now.getMonth() + 1);
+  const [saved, setSaved] = useState<AiReport | null>(null);
+  const [draft, setDraft] = useState('');
+  const [partial, setPartial] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loadFailure, setLoadFailure] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   const [history, setHistory] = useState<AiReportSummary[]>([]);
   const [showHistory, setShowHistory] = useState(false);
-  const [loadingId, setLoadingId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const captureRef = useRef<HTMLDivElement>(null);
@@ -152,95 +154,93 @@ export default function ReportPage() {
       });
   };
 
+  const selectedMonth = period === 'monthly' ? month : null;
+  const matching = history.find((r) =>
+    r.period === period && r.year === year && r.month === selectedMonth);
+  const current = saved?.period === period && saved.year === year &&
+    saved.month === selectedMonth ? saved : null;
+  const report = streaming || partial ? draft : current?.content ?? '';
+  const loadingId = !current && !partial && !streaming && loadFailure !== matching?.id
+    ? matching?.id : undefined;
+  const hasRun = streaming || !!report;
+
   useEffect(() => {
     refreshHistory();
     return () => abortRef.current?.abort();
   }, []);
 
+  const reportId = matching?.id;
+  useEffect(() => {
+    if (!reportId || streaming || partial || current || loadFailure === reportId) return;
+    let active = true;
+    getReport(reportId).then((full) => {
+      if (active) setSaved(full);
+    }).catch(() => {
+      if (active) {
+        setLoadFailure(reportId);
+        toast({ title: '读取历史报告失败', variant: 'destructive' });
+      }
+    });
+    return () => { active = false; };
+  }, [reportId, streaming, partial, current, toast, loadFailure]);
+
   const periodLabel =
     period === 'monthly' ? `${year} 年 ${month} 月` : `${year} 年度`;
 
-  const handleGenerate = () => {
+  const handleGenerate = async () => {
     if (streaming) {
       abortRef.current?.abort();
+      setStreaming(false);
       return;
     }
-    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-
-    const params: ReportParams = {
-      period,
-      year,
-      ...(period === 'monthly' ? { month } : {}),
-    };
-
-    setReport('');
+    const params: ReportParams = { period, year, ...(period === 'monthly' ? { month } : {}) };
+    setDraft('');
+    setPartial(false);
     setStreaming(true);
-    setHasRun(true);
-
-    let acc = '';
-
-    void streamReport(
-      params,
-      {
-        onDelta: (chunk) => {
-          acc += chunk;
-          setReport((prev) => prev + chunk);
-        },
-        onError: (err) => {
-          toast({
-            title: '生成失败',
-            description: err.message || '请检查 AI 配置后重试',
-            variant: 'destructive',
-          });
-        },
-        onDone: () => {
-          setStreaming(false);
-          // Archive completed reports (skip aborted / empty ones).
-          if (!controller.signal.aborted && acc.trim()) {
-            void saveReport({
-              period,
-              year,
-              ...(period === 'monthly' ? { month } : {}),
-              content: acc,
-            })
-              .then(refreshHistory)
-              .catch(() => {
-                /* saving is best-effort; the report is still shown locally */
-              });
-          }
-        },
-      },
-      controller.signal,
-    );
-  };
-
-  const handleLoad = async (item: AiReportSummary) => {
-    abortRef.current?.abort();
-    setLoadingId(item.id);
+    let received = false;
     try {
-      const full = await getReport(item.id);
-      setPeriod(full.period);
-      setYear(full.year);
-      if (full.period === 'monthly' && full.month) setMonth(full.month);
-      setReport(full.content);
-      setHasRun(true);
-      setShowHistory(false);
+      const content = await streamReport(params, (body) => {
+        if (controller.signal.aborted) return;
+        received = true;
+        setDraft(body);
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      setSaving(true);
+      const full = await saveReport({ ...params, content });
+      if (controller.signal.aborted) return;
+      setSaved(full);
+      refreshHistory();
     } catch (err) {
+      if (controller.signal.aborted) return;
+      setPartial(received);
       toast({
-        title: '加载失败',
-        description: err instanceof Error ? err.message : '无法读取报告',
+        title: '报告生成或保存失败',
+        description: err instanceof Error ? err.message : '请稍后重试',
         variant: 'destructive',
       });
     } finally {
-      setLoadingId(null);
+      if (abortRef.current === controller) {
+        setStreaming(false);
+        setSaving(false);
+      }
     }
+  };
+
+  const handleLoad = (item: AiReportSummary) => {
+    setPartial(false);
+    setLoadFailure(null);
+    setPeriod(item.period);
+    setYear(item.year);
+    if (item.month) setMonth(item.month);
+    setShowHistory(false);
   };
 
   const handleDeleteHistory = async (id: string) => {
     try {
       await deleteReport(id);
+      if (saved?.id === id) setSaved(null);
       setHistory((prev) => prev.filter((r) => r.id !== id));
     } catch (err) {
       toast({
@@ -303,7 +303,7 @@ export default function ReportPage() {
           <span className="text-xs font-medium text-muted-foreground">周期</span>
           <Select
             value={period}
-            onValueChange={(v) => setPeriod(v as Period)}
+            onValueChange={(v) => { setPartial(false); setPeriod(v as Period); }}
             disabled={streaming}
           >
             <SelectTrigger className="w-28">
@@ -320,7 +320,7 @@ export default function ReportPage() {
           <span className="text-xs font-medium text-muted-foreground">年份</span>
           <Select
             value={String(year)}
-            onValueChange={(v) => setYear(Number(v))}
+            onValueChange={(v) => { setPartial(false); setYear(Number(v)); }}
             disabled={streaming}
           >
             <SelectTrigger className="w-28">
@@ -341,7 +341,7 @@ export default function ReportPage() {
             <span className="text-xs font-medium text-muted-foreground">月份</span>
             <Select
               value={String(month)}
-              onValueChange={(v) => setMonth(Number(v))}
+              onValueChange={(v) => { setPartial(false); setMonth(Number(v)); }}
               disabled={streaming}
             >
               <SelectTrigger className="w-24">
@@ -359,11 +359,11 @@ export default function ReportPage() {
         )}
 
         <div className="ml-auto flex items-center gap-2">
-          <Button onClick={handleGenerate} className="gap-1.5">
+          <Button disabled={saving} onClick={handleGenerate} className="gap-1.5">
             {streaming ? (
               <>
                 <Loader2 className="size-4 animate-spin" />
-                生成中…
+                {saving ? '保存中…' : '停止生成'}
               </>
             ) : hasRun ? (
               <>
@@ -380,7 +380,7 @@ export default function ReportPage() {
           <Button
             variant="outline"
             onClick={handleExport}
-            disabled={!report || streaming || exporting}
+            disabled={!report || streaming || partial || exporting}
             className="gap-1.5"
           >
             {exporting ? (
@@ -421,7 +421,7 @@ export default function ReportPage() {
                 <button
                   type="button"
                   onClick={() => handleLoad(item)}
-                  disabled={loadingId === item.id}
+                  disabled={streaming || loadingId === item.id}
                   className="flex flex-1 items-center gap-2 text-left text-sm"
                 >
                   {loadingId === item.id ? (
@@ -436,6 +436,7 @@ export default function ReportPage() {
                 </button>
                 <button
                   type="button"
+                  disabled={streaming}
                   onClick={() => handleDeleteHistory(item.id)}
                   className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                   title="删除"
@@ -461,6 +462,12 @@ export default function ReportPage() {
           ref={captureRef}
           className="rounded-xl border border-border/60 bg-card p-6 sm:p-8"
         >
+          {partial && (
+            <p role="alert" className="mb-3 text-expense">
+              此为未完成或未保存的报告。
+              <button className="underline" onClick={() => setPartial(false)}>返回已保存版本</button>
+            </p>
+          )}
           {/* Capture header (branding for the exported image) */}
           <div className="mb-5 flex items-center justify-between border-b border-border/60 pb-4">
             <div>
