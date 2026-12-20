@@ -30,5 +30,3 @@ export function DirectionalTransition({ children }: { children: React.ReactNode 
     </ViewTransition>
   );
 }
-
-export const ViewTransitionAvailable = Boolean(ViewTransition);

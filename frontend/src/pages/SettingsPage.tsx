@@ -60,7 +60,7 @@ import * as aiService from '@/services/ai';
 import * as membersService from '@/services/members';
 import * as familyService from '@/services/family';
 import * as settingsService from '@/services/settings';
-import { clearAllTransactions } from '@/services/transactions';
+import { clearAllTransactions, list as listTransactions } from '@/services/transactions';
 import { updateProfile } from '@/services/auth';
 import type { LlmConfig, Member, Family, FamilyDetail, SettingsExport } from '@/types';
 import { cn } from '@/utils/cn';
@@ -113,6 +113,7 @@ export default function SettingsPage() {
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingMember, setDeletingMember] = useState<Member | null>(null);
 
+  const [clearCount, setClearCount] = useState<number | null>(null);
   const [clearTxnDialogOpen, setClearTxnDialogOpen] = useState(false);
   const [clearTxnConfirmText, setClearTxnConfirmText] = useState('');
   const [clearingTxns, setClearingTxns] = useState(false);
@@ -156,7 +157,6 @@ export default function SettingsPage() {
       await familyService.createFamily(newFamilyName.trim());
       setCreateFamilyOpen(false);
       setNewFamilyName('');
-      setFamilies(await familyService.listFamilies());
       useDataStore.getState().invalidateFamilies();
       addToast({ title: '家庭创建成功' });
     } catch {
@@ -176,7 +176,6 @@ export default function SettingsPage() {
       await familyService.joinFamily(inviteCodeInput.trim());
       setJoinFamilyOpen(false);
       setInviteCodeInput('');
-      setFamilies(await familyService.listFamilies());
       useDataStore.getState().invalidateFamilies();
       addToast({ title: '加入成功' });
     } catch (err: unknown) {
@@ -202,8 +201,11 @@ export default function SettingsPage() {
   async function handleLeaveFamily(familyId: string) {
     try {
       await familyService.leaveFamily(familyId);
+      if (familyId === user?.default_family_id) {
+        window.location.reload();
+        return;
+      }
       setFamilyDetailOpen(false);
-      setFamilies(await familyService.listFamilies());
       useDataStore.getState().invalidateFamilies();
       addToast({ title: '已退出家庭' });
     } catch (err: unknown) {
@@ -220,7 +222,6 @@ export default function SettingsPage() {
     try {
       await familyService.deleteFamily(familyId);
       setDeleteFamilyTarget(null);
-      setFamilies(await familyService.listFamilies());
       useDataStore.getState().invalidateFamilies();
       addToast({ title: '家庭已删除' });
     } catch (err: unknown) {
@@ -380,8 +381,6 @@ export default function SettingsPage() {
         addToast({ title: '成员已添加' });
       }
       setMemberDialogOpen(false);
-      const updated = await membersService.list();
-      setMembers(updated);
       useDataStore.getState().invalidateMembers();
     } catch {
       addToast({ title: '操作失败', variant: 'destructive' });
@@ -397,8 +396,6 @@ export default function SettingsPage() {
       addToast({ title: `"${deletingMember.name}" 已删除` });
       setDeleteDialogOpen(false);
       setDeletingMember(null);
-      const updated = await membersService.list();
-      setMembers(updated);
       useDataStore.getState().invalidateMembers();
     } catch {
       addToast({ title: '删除失败', variant: 'destructive' });
@@ -410,10 +407,11 @@ export default function SettingsPage() {
     setClearingTxns(true);
     try {
       const { deleted } = await clearAllTransactions();
-      addToast({ title: `已清除 ${deleted} 条记账记录及相关家庭成员` });
+      addToast({ title: `已清除 ${deleted} 条记账记录、关联人情及常用成员` });
       setClearTxnDialogOpen(false);
       setClearTxnConfirmText('');
       useDataStore.getState().invalidateTransactions();
+      useDataStore.getState().invalidateSocialGifts();
       useDataStore.getState().invalidateMembers();
     } catch {
       addToast({ title: '清除失败', variant: 'destructive' });
@@ -457,22 +455,19 @@ export default function SettingsPage() {
       if (!parsed || typeof parsed.version !== 'number') {
         throw new Error('invalid-format');
       }
-      // Apply frontend-only appearance (theme) locally first.
-      if (parsed.appearance?.theme) {
-        setTheme(parsed.appearance.theme);
-      }
+      const sameSession = () => {
+        const current = useAuthStore.getState().user;
+        return current?.id === user?.id && current?.default_family_id === user?.default_family_id;
+      };
+      if (!sameSession()) return;
       const result = await settingsService.importSettings(parsed);
+      if (!sameSession()) return;
+      if (parsed.appearance?.theme) setTheme(parsed.appearance.theme);
       // Reflect updated profile (avatar/nickname) in the auth store.
       setUser(result.user);
       // Refresh dependent UI across the app.
       useDataStore.getState().invalidateAll();
-      // Refresh the sections shown on this page.
-      try {
-        setFamilies(await familyService.listFamilies());
-      } catch { /* ignore */ }
-      try {
-        setMembers(await membersService.list());
-      } catch { /* ignore */ }
+      // Family and member lists refresh through their revision subscriptions.
       try {
         const cfg = await aiService.getConfig();
         setLlmConfig(cfg);
@@ -1439,7 +1434,16 @@ export default function SettingsPage() {
             <Button
               variant="destructive"
               size="sm"
-              onClick={() => { setClearTxnDialogOpen(true); setClearTxnConfirmText(''); }}
+              onClick={async () => {
+                setClearTxnConfirmText('');
+                try {
+                  const { total } = await listTransactions({ per_page: 1 });
+                  setClearCount(total);
+                  setClearTxnDialogOpen(true);
+                } catch {
+                  addToast({ title: '无法核对交易数量', variant: 'destructive' });
+                }
+              }}
             >
               <Trash2 className="h-3.5 w-3.5" />
               清除
@@ -1457,7 +1461,7 @@ export default function SettingsPage() {
               确认清除所有记账记录
             </DialogTitle>
             <DialogDescription>
-              此操作将永久删除当前家庭的所有交易记录及相关家庭成员，且无法恢复。请输入"删除所有记录"以确认。
+              此操作将永久删除「{families.find((f) => f.id === user?.default_family_id)?.name ?? user?.default_family_id}」的全部 {clearCount} 笔交易、关联人情记录及常用成员，且无法恢复。请输入"删除所有记录"以确认。
             </DialogDescription>
           </DialogHeader>
           <div className="py-3">

@@ -20,7 +20,7 @@ export async function create(payload: CreateMemberPayload): Promise<Member> {
 }
 
 export async function update(id: string, payload: UpdateMemberPayload): Promise<Member> {
-  const { data } = await api.patch<Member>(`/members/${id}`, payload);
+  const { data } = await api.put<Member>(`/members/${id}`, payload);
   return data;
 }
 

@@ -14,6 +14,7 @@ pub mod transactions;
 use std::sync::Arc;
 
 use axum::{
+    extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method},
     Router,
 };
@@ -39,7 +40,11 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
             Method::DELETE,
             Method::PATCH,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(crate::middleware::FAMILY_HEADER),
+        ])
         .allow_credentials(true);
 
     let state = AppState { pool, config };
@@ -87,7 +92,8 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
         )
         .route(
             "/api/transactions/import",
-            axum::routing::post(transactions::import_csv),
+            axum::routing::post(transactions::import_csv)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/api/transactions/export",
@@ -164,7 +170,10 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
         // Insights (home dashboard)
         .route("/api/insights", axum::routing::get(insights::get_insights))
         .route("/api/streak", axum::routing::get(streak::get_streak))
-        .route("/api/ai/ocr", axum::routing::post(ai::ocr))
+        .route(
+            "/api/ai/ocr",
+            axum::routing::post(ai::ocr).layer(DefaultBodyLimit::max(11 * 1024 * 1024)),
+        )
         .route(
             "/api/ai/ocr/availability",
             axum::routing::get(ai::ocr_availability),

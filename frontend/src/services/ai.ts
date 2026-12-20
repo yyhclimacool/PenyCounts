@@ -5,7 +5,7 @@ import type {
   LlmConfig,
   SaveReportRequest,
 } from '@/types';
-import { AUTH_TOKEN_KEY, api } from './api';
+import { api, checkFamilyConflict, sessionHeaders } from './api';
 
 export async function listReports(): Promise<AiReportSummary[]> {
   const { data } = await api.get<AiReportSummary[]>('/ai/reports');
@@ -45,8 +45,8 @@ export async function testConnection(payload: {
   return data;
 }
 
-export async function getChatHistory(): Promise<ChatMessage[]> {
-  const { data } = await api.get<ChatMessage[]>('/ai/chat/history');
+export async function getChatHistory(signal?: AbortSignal): Promise<ChatMessage[]> {
+  const { data } = await api.get<ChatMessage[]>('/ai/chat/history', { signal });
   return data;
 }
 
@@ -59,6 +59,18 @@ function resolveStreamUrl(suffix: string): string {
   return `${base.replace(/\/$/, '')}${suffix}`;
 }
 
+async function streamError(response: Response, authorization?: string): Promise<Error> {
+  const text = await response.text().catch(() => '');
+  try {
+    const body = JSON.parse(text);
+    checkFamilyConflict(response.status, body?.code, authorization);
+    if (typeof body?.error === 'string') return new Error(body.error);
+  } catch {
+    // Proxies can return plain text instead of JSON.
+  }
+  return new Error(text || '请求失败 (' + response.status + ')');
+}
+
 function resolveChatRequestUrl(): string {
   return resolveStreamUrl('/ai/chat');
 }
@@ -69,113 +81,58 @@ export interface ReportParams {
   month?: number;
 }
 
-export interface ReportStreamOptions {
-  onDelta?: (chunk: string) => void;
-  onDone?: () => void;
-  onError?: (error: Error) => void;
-}
-
-/**
- * Streams an AI-generated financial report (POST + SSE). Plain `data:` lines
- * carry Markdown tokens; `event: error` carries an error; `event: done` ends.
- */
+/** Only a successful terminal event can authorize archiving a report. */
 export async function streamReport(
   params: ReportParams,
-  options: ReportStreamOptions = {},
-  signal?: AbortSignal,
-): Promise<void> {
-  const { onDelta, onDone, onError } = options;
-  const url = resolveStreamUrl('/ai/report');
-  const token = localStorage.getItem(AUTH_TOKEN_KEY);
+  onDelta: (text: string) => void,
+  signal: AbortSignal,
+): Promise<string> {
+  const headers = sessionHeaders();
+  const res = await fetch(resolveStreamUrl('/ai/report'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...headers,
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+  if (!res.ok) throw await streamError(res, headers.Authorization);
+  if (!res.body) throw new Error('响应体不可读');
 
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(params),
-      signal,
-    });
-  } catch (e) {
-    onError?.(e instanceof Error ? e : new Error(String(e)));
-    onDone?.();
-    return;
-  }
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    onError?.(new Error(text || `请求失败 (${res.status})`));
-    onDone?.();
-    return;
-  }
-
-  const reader = res.body?.getReader();
-  if (!reader) {
-    onError?.(new Error('响应体不可读'));
-    onDone?.();
-    return;
-  }
-
-  const decoder = new TextDecoder();
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let carry = '';
-  let currentEvent = 'message';
-  let dataLines: string[] = [];
-
-  const dispatchEvent = () => {
-    const evt = currentEvent;
-    const payload = dataLines.join('\n');
-    currentEvent = 'message';
-    dataLines = [];
-    if (dataLines.length === 0 && payload === '') return;
-    if (payload === '[DONE]') return;
-    if (evt === 'error') {
-      onError?.(new Error(payload));
-      return;
-    }
-    if (evt === 'done') return;
-    if (payload) onDelta?.(payload);
-  };
-
-  const handleLine = (raw: string) => {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line === '') {
-      dispatchEvent();
-      return;
-    }
-    if (line.startsWith(':')) return;
-    if (line.startsWith('event:')) {
-      let name = line.slice(6);
-      if (name.startsWith(' ')) name = name.slice(1);
-      currentEvent = name;
-      return;
-    }
-    if (line.startsWith('data:')) {
-      let value = line.slice(5);
-      if (value.startsWith(' ')) value = value.slice(1);
-      dataLines.push(value);
-    }
-  };
-
+  let report = '';
+  let event = '';
+  let data: string[] = [];
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      carry += decoder.decode(value, { stream: true });
-      const parts = carry.split('\n');
-      carry = parts.pop() ?? '';
-      for (const raw of parts) handleLine(raw);
+      if (done) throw new Error('报告生成中断，未覆盖原报告');
+      const lines = (carry + value).split('\n');
+      carry = lines.pop() ?? '';
+      for (const raw of lines) {
+        const line = raw.replace(/\r$/, '');
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        if (line !== '') continue;
+        const payload = data.join('\n');
+        if (event === 'error') throw new Error(payload || '生成报告失败');
+        if (event === 'done' && payload === '[DONE]') {
+          if (!report.trim()) throw new Error('报告内容为空');
+          return report;
+        }
+        if (data.length) {
+          report += payload;
+          onDelta(report);
+        }
+        data = [];
+        event = '';
+      }
     }
-    if (carry) handleLine(carry);
-    dispatchEvent();
-  } catch (e) {
-    if (e instanceof Error && e.name === 'AbortError') return;
-    onError?.(e instanceof Error ? e : new Error(String(e)));
   } finally {
-    onDone?.();
+    await reader.cancel().catch(() => {});
   }
 }
 
@@ -203,7 +160,7 @@ export async function chat(
 ): Promise<void> {
   const { onDelta, onToolResult, onDone, onError } = options;
   const url = resolveChatRequestUrl();
-  const token = localStorage.getItem(AUTH_TOKEN_KEY);
+  const headers = sessionHeaders();
 
   let res: Response;
   try {
@@ -212,7 +169,7 @@ export async function chat(
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...headers,
       },
       // The backend resolves "today" / default times in the user's timezone.
       body: JSON.stringify({
@@ -228,8 +185,7 @@ export async function chat(
   }
 
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    onError?.(new Error(text || `请求失败 (${res.status})`));
+    onError?.(await streamError(res, headers.Authorization));
     onDone?.();
     return;
   }

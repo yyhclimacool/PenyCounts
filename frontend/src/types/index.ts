@@ -342,6 +342,7 @@ export interface SettingsExport {
     name: string;
     type: string;
     icon: string;
+    system?: boolean;
     subcategories: { name: string; icon: string }[];
   }[];
   appearance?: {

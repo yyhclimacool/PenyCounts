@@ -37,9 +37,7 @@ import {
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
@@ -51,6 +49,7 @@ import { useDataStore } from '@/stores/dataStore';
 import type { Transaction, Category, Member } from '@/types';
 import { formatCurrency } from '@/utils/format';
 import { cn } from '@/utils/cn';
+import { useRequest } from '@/hooks/useRequest';
 import { useToast } from '@/hooks/useToast';
 import { DatePicker } from '@/components/ui/date-picker';
 import { loadPersisted, savePersisted } from '@/utils/persist';
@@ -78,8 +77,8 @@ const defaultForm: FormState = {
   currency: 'CNY',
   category_id: '',
   subcategory_id: '',
-  date: dayjs().format('YYYY-MM-DD'),
-  time: dayjs().format('HH:mm'),
+  date: '',
+  time: '',
   location: '',
   note: '',
 };
@@ -88,11 +87,8 @@ export default function TransactionsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { addToast } = useToast();
 
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(20);
-  const [loading, setLoading] = useState(true);
 
   const [filterType, setFilterType] = useState<string>('all');
   const [filterCategoryId, setFilterCategoryId] = useState<string>('all');
@@ -122,6 +118,7 @@ export default function TransactionsPage() {
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [importErrors, setImportErrors] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -129,44 +126,45 @@ export default function TransactionsPage() {
   const categoriesRev = useDataStore((s) => s.categoriesRev);
   const membersRev = useDataStore((s) => s.membersRev);
 
-  const fetchTransactions = useCallback(async () => {
-    setLoading(true);
-    try {
-      const filters: Record<string, unknown> = {
-        page,
-        per_page: perPage,
-      };
-      if (filterType !== 'all') filters.type = filterType;
-      if (filterCategoryId !== 'all') filters.category_id = filterCategoryId;
-      if (filterSubcategoryId !== 'all') filters.subcategory_id = filterSubcategoryId;
-      if (filterMember !== 'all') filters.member_name = filterMember;
-      if (dateFrom) filters.start_date = dateFrom;
-      if (dateTo) filters.end_date = dateTo;
-      if (minAmount) filters.min_amount = minAmount;
-      if (maxAmount) filters.max_amount = maxAmount;
-      if (searchText.trim()) filters.search = searchText.trim();
-      const res = await transactionsService.list(filters);
-      setTransactions(res.data);
-      setTotal(res.total);
-    } catch {
-      addToast({ title: '加载交易失败', variant: 'destructive' });
-    } finally {
-      setLoading(false);
-    }
-  }, [page, perPage, filterType, filterCategoryId, filterSubcategoryId, filterMember, dateFrom, dateTo, minAmount, maxAmount, searchText, addToast, transactionsRev]);
+  const filters = useMemo(() => ({
+    type: filterType === 'income' || filterType === 'expense' ? filterType : undefined,
+    category_id: filterCategoryId !== 'all' ? filterCategoryId : undefined,
+    subcategory_id: filterSubcategoryId !== 'all' ? filterSubcategoryId : undefined,
+    member_name: filterMember !== 'all' ? filterMember : undefined,
+    start_date: dateFrom || undefined,
+    end_date: dateTo || undefined,
+    min_amount: minAmount || undefined,
+    max_amount: maxAmount || undefined,
+    search: searchText.trim() || undefined,
+  } satisfies transactionsService.TransactionListFilters), [
+    filterType, filterCategoryId, filterSubcategoryId, filterMember,
+    dateFrom, dateTo, minAmount, maxAmount, searchText,
+  ]);
 
-  useEffect(() => {
-    fetchTransactions();
-  }, [fetchTransactions]);
+  const loadPage = useCallback(async (signal: AbortSignal) => {
+    const res = await transactionsService.list({ ...filters, page, per_page: perPage }, signal);
+    const last = Math.max(1, Math.ceil(res.total / perPage));
+    if (!signal.aborted && page > last) setPage(last);
+    return res;
+  }, [filters, page, perPage]);
 
+  const { data: result, loading, failed } = useRequest(loadPage, transactionsRev);
+  const transactions = result?.data;
+  const total = result?.total ?? 0;
+
+  useEffect(() => () => clearTimeout(searchTimerRef.current), []);
   useEffect(() => {
-    Promise.all([categoriesService.getAll(), membersService.list()]).then(
-      ([cats, mems]) => {
-        setCategories(cats);
-        setAllMembers(mems);
-      },
-    );
-  }, [categoriesRev, membersRev]);
+    let active = true;
+    categoriesService.getAll().then((cats) => { if (active) setCategories(cats); })
+      .catch(() => { if (active) addToast({ title: '加载分类失败', variant: 'destructive' }); });
+    return () => { active = false; };
+  }, [categoriesRev, addToast]);
+  useEffect(() => {
+    let active = true;
+    membersService.list().then((members) => { if (active) setAllMembers(members); })
+      .catch(() => { if (active) addToast({ title: '加载成员失败', variant: 'destructive' }); });
+    return () => { active = false; };
+  }, [membersRev, addToast]);
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
@@ -192,7 +190,7 @@ export default function TransactionsPage() {
     const subMap = new Map(
       categories.flatMap((c) => (c.subcategories ?? []).map((s) => [s.id, s])),
     );
-    return transactions.map((tx) => ({
+    return (transactions ?? []).map((tx) => ({
       ...tx,
       category: catMap.get(tx.category_id),
       subcategory: tx.subcategory_id ? subMap.get(tx.subcategory_id) : undefined,
@@ -233,7 +231,8 @@ export default function TransactionsPage() {
     // Default to the last date the user picked (persisted), not always today.
     setForm({
       ...defaultForm,
-      date: loadPersisted(LAST_TX_DATE_KEY, defaultForm.date),
+      date: loadPersisted(LAST_TX_DATE_KEY, dayjs().format('YYYY-MM-DD')),
+      time: dayjs().format('HH:mm'),
     });
     setMemberTags([]);
     setMemberInput('');
@@ -321,7 +320,6 @@ export default function TransactionsPage() {
       savePersisted(LAST_TX_DATE_KEY, form.date);
 
       setDialogOpen(false);
-      fetchTransactions();
       useDataStore.getState().invalidateTransactions();
       useDataStore.getState().invalidateSocialGifts();
       if (memberTags.length > 0) {
@@ -342,7 +340,6 @@ export default function TransactionsPage() {
       addToast({ title: '交易已删除' });
       setDeleteDialogOpen(false);
       setDeletingId(null);
-      fetchTransactions();
       useDataStore.getState().invalidateTransactions();
       useDataStore.getState().invalidateSocialGifts();
     } catch {
@@ -354,22 +351,29 @@ export default function TransactionsPage() {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
+    setImportErrors([]);
+    if (file.size > 64 * 1024 * 1024) {
+      addToast({ title: 'CSV 文件超过 64 MiB，请按日期分批导出后再导入', variant: 'destructive' });
+      return;
+    }
     setImporting(true);
     try {
-      const content = await file.text();
-      const result = await transactionsService.importCsv(content);
+      const result = await transactionsService.importCsv(file);
+      setImportErrors(result.errors);
       addToast({
         title: `导入完成：共 ${result.total} 条，成功 ${result.imported} 条${result.skipped > 0 ? `，跳过 ${result.skipped} 条` : ''}`,
       });
       if (result.imported > 0) {
-        fetchTransactions();
         useDataStore.getState().invalidateTransactions();
         useDataStore.getState().invalidateSocialGifts();
         useDataStore.getState().invalidateMembers();
-        useDataStore.getState().invalidateCategories();
       }
-    } catch {
-      addToast({ title: '导入失败', variant: 'destructive' });
+    } catch (err) {
+      const response = (err as { response?: { status: number; data?: { error?: string } } }).response;
+      addToast({
+        title: response?.status === 413 ? '文件过大，请分批导入' : response?.data?.error ?? '导入失败',
+        variant: 'destructive',
+      });
     } finally {
       setImporting(false);
     }
@@ -378,16 +382,6 @@ export default function TransactionsPage() {
   async function handleExport() {
     setExporting(true);
     try {
-      const filters: Record<string, unknown> = {};
-      if (filterType !== 'all') filters.type = filterType;
-      if (filterCategoryId !== 'all') filters.category_id = filterCategoryId;
-      if (filterSubcategoryId !== 'all') filters.subcategory_id = filterSubcategoryId;
-      if (filterMember !== 'all') filters.member_name = filterMember;
-      if (dateFrom) filters.start_date = dateFrom;
-      if (dateTo) filters.end_date = dateTo;
-      if (minAmount) filters.min_amount = minAmount;
-      if (maxAmount) filters.max_amount = maxAmount;
-      if (searchText.trim()) filters.search = searchText.trim();
       await transactionsService.exportCsv(filters);
       addToast({ title: '导出成功' });
     } catch {
@@ -432,6 +426,10 @@ export default function TransactionsPage() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      addToast({ title: '图片超过 10 MiB，请压缩后重试', variant: 'destructive' });
+      return;
+    }
     setOcrLoading(true);
     try {
       const r = await ocrService.extractFromImage(file);
@@ -507,6 +505,16 @@ export default function TransactionsPage() {
           </Button>
         </div>
       </div>
+
+      <p className="text-xs text-muted-foreground">
+        CSV 仅导出符合筛选条件的交易、分摊和关联人情。导入上限 64 MiB，跨家庭恢复请先导入自定义分类配置。旧版 CSV 重复导入会新增交易。
+      </p>
+      {importErrors.length > 0 && (
+        <details className="text-sm text-expense">
+          <summary>查看跳过原因（最多显示 100 条）</summary>
+          {importErrors.slice(0, 100).map((error, index) => <p key={index}>{error}</p>)}
+        </details>
+      )}
 
       {/* Filters Toolbar */}
       <Card>
@@ -676,6 +684,8 @@ export default function TransactionsPage() {
         <div className="flex items-center justify-center h-48">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
+      ) : failed ? (
+        <p role="alert" className="py-8 text-center text-expense">加载交易失败，请检查筛选条件后重试</p>
       ) : enrichedTransactions.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center py-16">
@@ -715,7 +725,7 @@ export default function TransactionsPage() {
                   ))}
                 </div>
                 <span className="text-xs text-muted-foreground tabular-nums">
-                  {txs.length}笔
+                  本页小计 · {txs.length}笔
                 </span>
               </div>
               <Card>

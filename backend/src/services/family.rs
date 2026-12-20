@@ -159,47 +159,49 @@ pub async fn leave_family(
     user_id: Uuid,
     family_id: Uuid,
 ) -> Result<(), AppError> {
-    let membership = sqlx::query_as::<_, (String,)>(
+    let mut tx = pool.begin().await?;
+    // Serialize leave and switch for this account. Membership removal and
+    // the fallback default must be visible in the same commit.
+    let current = sqlx::query_scalar::<_, Uuid>(
+        "SELECT default_family_id FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let role = sqlx::query_scalar::<_, String>(
         "SELECT role FROM family_members WHERE family_id = $1 AND user_id = $2",
     )
     .bind(family_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound("您不是该家庭成员".into()))?;
-
-    if membership.0 == "owner" {
+    if role == "owner" {
         return Err(AppError::BadRequest("家庭创建者不能退出家庭".into()));
     }
 
+    if current == family_id {
+        let fallback = sqlx::query_scalar::<_, Uuid>(
+            "SELECT family_id FROM family_members WHERE user_id = $1 AND family_id <> $2
+             ORDER BY joined_at, family_id LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(family_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::Conflict("请至少保留一个家庭".into()))?;
+        sqlx::query("UPDATE users SET default_family_id = $1 WHERE id = $2")
+            .bind(fallback)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     sqlx::query("DELETE FROM family_members WHERE family_id = $1 AND user_id = $2")
         .bind(family_id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-
-    let default: (Uuid,) = sqlx::query_as("SELECT default_family_id FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-
-    if default.0 == family_id {
-        let other: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT family_id FROM family_members WHERE user_id = $1 LIMIT 1",
-        )
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some(other_fam) = other {
-            sqlx::query("UPDATE users SET default_family_id = $1 WHERE id = $2")
-                .bind(other_fam.0)
-                .bind(user_id)
-                .execute(pool)
-                .await?;
-        }
-    }
-
+    tx.commit().await?;
     Ok(())
 }
 
@@ -208,24 +210,23 @@ pub async fn switch_default_family(
     user_id: Uuid,
     req: SwitchFamilyRequest,
 ) -> Result<(), AppError> {
-    let membership = sqlx::query_as::<_, (Uuid,)>(
-        "SELECT id FROM family_members WHERE family_id = $1 AND user_id = $2",
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let result = sqlx::query(
+        "UPDATE users SET default_family_id = $1 WHERE id = $2
+         AND EXISTS (SELECT FROM family_members WHERE family_id = $1 AND user_id = $2)",
     )
     .bind(req.family_id)
     .bind(user_id)
-    .fetch_optional(pool)
+    .execute(&mut *tx)
     .await?;
-
-    if membership.is_none() {
+    if result.rows_affected() == 0 {
         return Err(AppError::BadRequest("您不是该家庭成员".into()));
     }
-
-    sqlx::query("UPDATE users SET default_family_id = $1 WHERE id = $2")
-        .bind(req.family_id)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-
+    tx.commit().await?;
     Ok(())
 }
 

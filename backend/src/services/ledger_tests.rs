@@ -48,9 +48,12 @@ async fn filtered_csv_preserves_members_time_and_currency(pool: PgPool) {
         members.iter().map(|m| m.share_amount).sum::<Decimal>(),
         Decimal::TEN
     );
-    let exported = transaction::export_csv(&pool, family, filter())
+    use futures::TryStreamExt;
+    let exported = transaction::export_stream(pool.clone(), family, filter())
+        .try_collect::<Vec<_>>()
         .await
-        .unwrap();
+        .unwrap()
+        .concat();
     assert!(exported.contains("\"A, B, C\""));
     assert!(!exported.contains("tea"));
     let mut tx = pool.begin().await.unwrap();
@@ -192,4 +195,307 @@ async fn custom_subcategories_on_default_categories_stay_in_their_family(pool: P
         .unwrap();
     assert!(own.prompt_listing().contains("test-private-subcategory"));
     assert!(!other.prompt_listing().contains("test-private-subcategory"));
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn stale_and_unscoped_requests_cannot_clear_the_active_ledger(pool: PgPool) {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (user, previous) = fixture(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    let active = family::create_default_family(&mut tx, user).await.unwrap();
+    tx.commit().await.unwrap();
+    let config = AppConfig {
+        database_url: String::new(),
+        jwt_secret: "disposable".into(),
+        jwt_expiry_hours: 1,
+        server_host: String::new(),
+        server_port: 0,
+        frontend_url: "http://localhost".into(),
+    };
+    let token = auth::generate_jwt(&config, user).unwrap();
+    let app = crate::handlers::create_router(pool.clone(), std::sync::Arc::new(config));
+    let request = |method: &str, path: &str, context: Option<Uuid>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Authorization", format!("Bearer {token}"));
+        if let Some(id) = context {
+            req = req.header("X-Family-Id", id.to_string());
+        }
+        req
+    };
+    let response = app
+        .clone()
+        .oneshot(
+            request("POST", "/api/transactions/import", Some(active))
+                .header("Content-Type", "text/csv; charset=utf-8")
+                .body(Body::from("日期,收支,金额\n2026/01/02,支出,1\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    for (context, status) in [
+        (Some(previous), StatusCode::CONFLICT),
+        (None, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                request("DELETE", "/api/transactions/clear", context)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if context.is_some() {
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                "FAMILY_CHANGED"
+            );
+        }
+    }
+    let notes: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT note FROM transactions WHERE family_id = $1")
+            .bind(active)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(notes, vec![None]);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn csv_replay_preserves_linked_gifts_and_commas_in_names(pool: PgPool) {
+    use futures::TryStreamExt;
+    let (user, source) = fixture(&pool).await;
+    let (_, target) = super::social_gift::create_social_gift(
+        &pool,
+        user,
+        source,
+        serde_json::from_value(json!({
+            "type":"give","person_name":"Last, First","relation":"同事","occasion":"生日",
+            "amount":"100","currency":"CNY","date":"2026-01-02","kind":"红包"
+        }))
+        .unwrap(),
+        chrono::NaiveTime::MIN,
+    )
+    .await
+    .unwrap();
+    assert!(target.is_some());
+    let csv = transaction::export_stream(
+        pool.clone(),
+        source,
+        serde_json::from_value(json!({})).unwrap(),
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+    .concat();
+    let mut tx = pool.begin().await.unwrap();
+    let destination = family::create_default_family(&mut tx, user).await.unwrap();
+    tx.commit().await.unwrap();
+    for (family, expected) in [(source, 0), (destination, 1), (destination, 0)] {
+        let report = transaction::import_csv(&pool, user, family, &csv)
+            .await
+            .unwrap();
+        assert_eq!(report.imported, expected, "{:?}", report.errors);
+        assert_eq!(report.skipped, 1 - expected);
+    }
+    let records: Vec<(String, String, String, Decimal)> = sqlx::query_as(
+        "SELECT g.person_name, g.relation, m.member_name, m.share_amount FROM social_gifts g
+         JOIN transaction_members m ON g.transaction_id=m.transaction_id WHERE g.family_id=$1",
+    )
+    .bind(destination)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        records,
+        vec![(
+            "Last, First".into(),
+            "同事".into(),
+            "Last, First".into(),
+            Decimal::from(100)
+        )]
+    );
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn social_filter_precedes_pagination_and_empty_pages_keep_total(pool: PgPool) {
+    let (user, family) = fixture(&pool).await;
+    let mut csv =
+        "日期,收支,金额,分类,人员\n2026/01/01,支出,100,人情往来,\"Alice,Bob\"\n".to_owned();
+    csv.push_str(&"2026/01/02,支出,1,餐饮美食,Alice\n".repeat(100));
+    assert_eq!(
+        transaction::import_csv(&pool, user, family, &csv)
+            .await
+            .unwrap()
+            .imported,
+        101
+    );
+    let filter = |social: bool, page: i64| {
+        serde_json::from_value(
+            json!({"social_only":social,"member_name":"Alice","page":page,"per_page":100}),
+        )
+        .unwrap()
+    };
+    let social = transaction::list_transactions(&pool, family, filter(true, 1))
+        .await
+        .unwrap();
+    assert_eq!(social.total, 1);
+    assert_eq!(social.data[0].amount, Decimal::from(100));
+    let shares = transaction::get_transaction_members(&pool, family, social.data[0].id)
+        .await
+        .unwrap();
+    assert_eq!(shares.len(), 2);
+    assert!(shares.iter().all(|m| m.share_amount == Decimal::from(50)));
+    for (page, count) in [(1, 100), (2, 1), (3, 0)] {
+        let all = transaction::list_transactions(&pool, family, filter(false, page))
+            .await
+            .unwrap();
+        assert_eq!(all.total, 101);
+        assert_eq!(all.data.len(), count);
+    }
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn category_deletion_and_period_conflicts_leave_budgets_intact(pool: PgPool) {
+    use super::{budget, category};
+    use crate::models::{BudgetRequest, CreateCategoryRequest};
+    let (user, family) = fixture(&pool).await;
+    let cat = category::create_category(
+        &pool,
+        user,
+        family,
+        CreateCategoryRequest {
+            name: "Test".into(),
+            r#type: "expense".into(),
+            icon: "🧾".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let limit = |period: &str| BudgetRequest {
+        category_id: Some(cat.id),
+        amount: Decimal::ZERO,
+        period: period.into(),
+    };
+    budget::create_budget(&pool, user, family, limit("monthly"))
+        .await
+        .unwrap();
+    let annual = budget::create_budget(&pool, user, family, limit("yearly"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        budget::update_budget(&pool, family, annual.id, limit("monthly")).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        category::delete_category(&pool, family, cat.id).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(budget::list_budgets(&pool, family).await.unwrap().len(), 2);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn future_transactions_are_preserved_but_do_not_count_as_activity(pool: PgPool) {
+    let (user, family) = fixture(&pool).await;
+    let tomorrow = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+    let csv = format!("日期,收支,金额\n{tomorrow},支出,10\n");
+    assert_eq!(
+        transaction::import_csv(&pool, user, family, &csv)
+            .await
+            .unwrap()
+            .imported,
+        1
+    );
+    let streak = super::streak::generate(&pool, family).await.unwrap();
+    assert_eq!(streak.longest_streak, 0);
+    let summary = super::insights::generate(&pool, family)
+        .await
+        .unwrap()
+        .overview;
+    assert_eq!(summary.days_since_last_txn, None);
+    assert_eq!(summary.month_expense, Decimal::ZERO);
+    assert_eq!(summary.projected_expense, Decimal::ZERO);
+}
+
+#[sqlx::test]
+#[ignore = "requires a disposable PostgreSQL server"]
+async fn settings_and_csv_distinguish_same_named_system_and_custom_categories(pool: PgPool) {
+    use super::{category, settings};
+    use futures::TryStreamExt;
+    let (user, source) = fixture(&pool).await;
+    let system:Uuid=sqlx::query_scalar("SELECT id FROM categories WHERE user_id IS NULL AND type = 'expense' AND name = '餐饮美食'")
+        .fetch_one(&pool).await.unwrap();
+    let custom = category::create_category(
+        &pool,
+        user,
+        source,
+        serde_json::from_value(json!({
+            "name":"餐饮美食","type":"expense","icon":"X"
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    for (id, label) in [(system, "system"), (custom.id, "custom")] {
+        let req = serde_json::from_value(json!({
+            "category_id":id,"amount":"10","type":"expense","currency":"CNY",
+            "date":"2026-01-01","time":"12:00:00","note":label
+        }))
+        .unwrap();
+        transaction::create_transaction(&pool, user, source, req)
+            .await
+            .unwrap();
+    }
+    let csv = transaction::export_stream(
+        pool.clone(),
+        source,
+        serde_json::from_value(json!({})).unwrap(),
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+    .concat();
+    let config = settings::export_settings(&pool, user, source)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let dest = family::create_default_family(&mut tx, user).await.unwrap();
+    tx.commit().await.unwrap();
+    // Until the destination has the custom category, only its system entry is safe.
+    let result = transaction::import_csv(&pool, user, dest, &csv)
+        .await
+        .unwrap();
+    assert_eq!((result.imported, result.skipped), (1, 1));
+    settings::import_settings(&pool, user, dest, config)
+        .await
+        .unwrap();
+    let replay = transaction::import_csv(&pool, user, dest, &csv)
+        .await
+        .unwrap();
+    assert_eq!((replay.imported, replay.skipped), (1, 1));
+    let restored:Vec<(String,bool)>=sqlx::query_as(
+        "SELECT t.note,c.user_id IS NULL FROM transactions t JOIN categories c ON t.category_id = c.id
+         WHERE t.family_id=$1 ORDER BY t.note"
+    ).bind(dest).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        restored,
+        vec![("custom".into(), false), ("system".into(), true)]
+    );
 }

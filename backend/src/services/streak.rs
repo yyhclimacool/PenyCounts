@@ -17,17 +17,19 @@ struct DayRow {
 }
 
 pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<StreakResponse, AppError> {
+    let today = Local::now().date_naive();
     // Distinct active dates with per-day transaction counts (ascending).
     let rows = sqlx::query_as::<_, DayRow>(
         r#"
         SELECT date, COUNT(*) AS cnt
         FROM transactions
-        WHERE family_id = $1
+        WHERE family_id = $1 AND date <= $2
         GROUP BY date
         ORDER BY date ASC
         "#,
     )
     .bind(family_id)
+    .bind(today)
     .fetch_all(pool)
     .await?;
 
@@ -38,7 +40,6 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<StreakResponse, 
         rows.iter().map(|r| (r.date, r.cnt)).collect();
     let active_dates: Vec<NaiveDate> = rows.iter().map(|r| r.date).collect();
 
-    let today = Local::now().date_naive();
     let today_logged = count_by_date.contains_key(&today);
 
     // Longest streak across all history.

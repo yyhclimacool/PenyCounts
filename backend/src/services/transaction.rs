@@ -1,15 +1,11 @@
-use std::collections::HashMap;
-use std::str::FromStr;
-
-use chrono::{Datelike, NaiveTime, Utc};
-use futures::TryStreamExt;
+use chrono::Utc;
 use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::models::{
-    CreateTransactionRequest, ImportResult, PaginatedResponse, Transaction, TransactionFilter,
+    CreateTransactionRequest, PaginatedResponse, Transaction, TransactionFilter,
     TransactionMember,
 };
 
@@ -258,6 +254,9 @@ fn filtered<'a>(
     condition!(f.currency.as_deref(), "t.currency = ");
     condition!(f.min_amount, "t.amount >= ");
     condition!(f.max_amount, "t.amount <= ");
+    if f.social_only == Some(true) {
+        q.push(" AND EXISTS (SELECT FROM categories c WHERE c.id = t.category_id AND c.name LIKE '%人情%')");
+    }
     if let Some(name) = &f.member_name {
         q.push(" AND EXISTS (SELECT FROM transaction_members m WHERE m.transaction_id = t.id AND m.member_name = ")
             .push_bind(name).push(")");
@@ -278,18 +277,25 @@ pub async fn list_transactions(
     filter: TransactionFilter,
 ) -> Result<PaginatedResponse<Transaction>, AppError> {
     let (page, per_page, offset) = pagination(filter.page, filter.per_page);
-    let total = filtered("SELECT COUNT(*) FROM transactions t", family_id, &filter)
-        .build_query_scalar()
-        .fetch_one(pool)
-        .await?;
-    let data = filtered("SELECT t.* FROM transactions t", family_id, &filter)
+    // A short non-empty page (or empty first page) already tells us the
+    // exact count. Avoid a second full text/member scan for sparse searches.
+    let mut data = filtered("SELECT t.* FROM transactions t", family_id, &filter)
         .push(" ORDER BY t.date DESC, t.time DESC, t.id LIMIT ")
-        .push_bind(i64::from(per_page))
+        .push_bind(i64::from(per_page) + 1)
         .push(" OFFSET ")
         .push_bind(offset)
         .build_query_as()
         .fetch_all(pool)
         .await?;
+    let total = if data.len() <= per_page as usize && (offset == 0 || !data.is_empty()) {
+        offset + data.len() as i64
+    } else {
+        data.truncate(per_page as usize);
+        filtered("SELECT COUNT(*) FROM transactions t", family_id, &filter)
+            .build_query_scalar()
+            .fetch_one(pool)
+            .await?
+    };
     Ok(PaginatedResponse {
         data,
         total,
@@ -396,89 +402,8 @@ pub(crate) async fn update_transaction_in(
     Ok(transaction)
 }
 
-pub async fn export_csv(
-    pool: &PgPool,
-    family_id: Uuid,
-    filter: TransactionFilter,
-) -> Result<String, AppError> {
-    let mut query = filtered(
-        "SELECT t.note, t.date, t.time, t.currency, c.name as category_name, s.name as subcategory_name,
-           t.amount, t.type, t.location,
-           COALESCE((SELECT string_agg(DISTINCT m.member_name, ', ' ORDER BY m.member_name)
-                     FROM transaction_members m WHERE m.transaction_id = t.id), '') as members
-         FROM transactions t
-         LEFT JOIN categories c ON c.id = t.category_id
-         LEFT JOIN subcategories s ON s.id = t.subcategory_id",
-        family_id, &filter,
-    );
-    query.push(" ORDER BY t.date, t.created_at, t.id");
-    let mut rows = query.build_query_as::<ExportRow>().fetch(pool);
-    let mut csv =
-        String::from("\u{FEFF}备注,日期,分类,子分类,金额,收支,流水,月份,人员,地点,币种,时间\n");
-    while let Some(row) = rows.try_next().await? {
-        let note = row.note.as_deref().unwrap_or("");
-        let date_str = row.date.format("%Y/%m/%d").to_string();
-        let cat = row.category_name.as_deref().unwrap_or("");
-        let sub = row.subcategory_name.as_deref().unwrap_or("");
-        let amount_f = row.amount.to_string();
-        let type_label = if row.r#type == "income" { "收入" } else { "支出" };
-        let flow = if row.r#type == "income" {
-            format!("{} {}", row.currency, row.amount)
-        } else {
-            format!("-{} {}", row.currency, row.amount)
-        };
-        let flow = csv_escape(&flow);
-        let month = format!("{} 月", row.date.month());
-        let members = &row.members;
-        let location = row.location.as_deref().unwrap_or("");
-
-        let escaped_note = csv_escape(note);
-        let escaped_cat = csv_escape(cat);
-        let escaped_sub = csv_escape(sub);
-        let escaped_members = csv_escape(members);
-        let escaped_location = csv_escape(location);
-
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            escaped_note,
-            date_str,
-            escaped_cat,
-            escaped_sub,
-            amount_f,
-            type_label,
-            flow,
-            month,
-            escaped_members,
-            escaped_location,
-            csv_escape(&row.currency),
-            row.time
-        ));
-    }
-
-    Ok(csv)
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains(['\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct ExportRow {
-    time: NaiveTime,
-    currency: String,
-    note: Option<String>,
-    date: chrono::NaiveDate,
-    category_name: Option<String>,
-    subcategory_name: Option<String>,
-    amount: Decimal,
-    r#type: String,
-    location: Option<String>,
-    members: String,
-}
+mod ledger_csv;
+pub use ledger_csv::{export_stream, import_csv};
 
 pub async fn clear_all_transactions(
     pool: &PgPool,
@@ -766,274 +691,6 @@ fn classify_transaction(csv_cat: &str, note: &str, txn_type: &str) -> (&'static 
     }
 
     ("其他支出", Some("其他"))
-}
-
-async fn insert_batch(
-    conn: &mut PgConnection,
-    user_id: Uuid,
-    family_id: Uuid,
-    batch: &[(Uuid, CreateTransactionRequest)],
-) -> Result<(), AppError> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let mut q = QueryBuilder::new(
-        "INSERT INTO transactions (id, user_id, family_id, category_id, subcategory_id, type,
-         amount, currency, date, time, location, note, created_at) ",
-    );
-    q.push_values(batch, |mut b, (id, row)| {
-        b.push_bind(*id)
-            .push_bind(user_id)
-            .push_bind(family_id)
-            .push_bind(row.category_id)
-            .push_bind(row.subcategory_id)
-            .push_bind(&row.r#type)
-            .push_bind(row.amount)
-            .push_bind(&row.currency)
-            .push_bind(row.date)
-            .push_bind(row.time)
-            .push_bind(&row.location)
-            .push_bind(&row.note)
-            .push_bind(Utc::now());
-    });
-    q.build().execute(&mut *conn).await?;
-    let shares: Vec<_> = batch
-        .iter()
-        .flat_map(|(id, row)| {
-            split_amount(row.amount, row.members.as_deref().unwrap_or_default())
-                .into_iter()
-                .map(move |(name, share)| (*id, name, share))
-        })
-        .collect();
-    write_shares(conn, user_id, family_id, &shares).await
-}
-
-pub async fn import_csv(
-    pool: &PgPool,
-    user_id: Uuid,
-    family_id: Uuid,
-    content: &str,
-) -> Result<ImportResult, AppError> {
-    let categories =
-        crate::services::category::get_all_categories_with_subs(pool, family_id).await?;
-
-    struct CatInfo {
-        id: Uuid,
-        subs: HashMap<String, Uuid>,
-    }
-    let mut cat_lookup: HashMap<(String, String), CatInfo> = HashMap::new();
-    for cat in &categories {
-        let subs: HashMap<String, Uuid> = cat
-            .subcategories
-            .iter()
-            .map(|s| (s.name.clone(), s.id))
-            .collect();
-        cat_lookup.insert(
-            (cat.name.clone(), cat.r#type.clone()),
-            CatInfo { id: cat.id, subs },
-        );
-    }
-
-    let content = content.trim_start_matches('\u{feff}');
-    let mut reader = csv::Reader::from_reader(content.as_bytes());
-
-    // Map columns by header name so we support both the old layout and the new
-    // export format that inserts a 「子分类」 column at index 3. Fallbacks match
-    // the legacy positional layout.
-    let header = reader.headers().ok().cloned();
-    let find = |name: &str| -> Option<usize> {
-        header
-            .as_ref()
-            .and_then(|h| h.iter().position(|c| c.trim() == name))
-    };
-    let idx_note = find("备注").unwrap_or(0);
-    let idx_date = find("日期").unwrap_or(1);
-    let idx_cat = find("分类").unwrap_or(2);
-    let idx_sub = find("子分类");
-    let idx_currency = find("币种");
-    let idx_time = find("时间");
-    let idx_amount = find("金额").unwrap_or(3);
-    let idx_type = find("收支").unwrap_or(4);
-    let idx_member = find("人员").unwrap_or(7);
-    let idx_location = find("地点").unwrap_or(8);
-
-    let mut total = 0usize;
-    let mut imported = 0usize;
-    let mut skipped = 0usize;
-    let mut errors: Vec<String> = vec![];
-
-    let mut tx = pool.begin().await?;
-
-    let mut batch = Vec::with_capacity(500);
-    for result in reader.records() {
-        total += 1;
-        let row = total + 1;
-        let record = match result {
-            Ok(r) => r,
-            Err(e) => {
-                errors.push(format!("行 {}: 解析错误 - {}", row, e));
-                skipped += 1;
-                continue;
-            }
-        };
-
-        let note = record.get(idx_note).unwrap_or("").trim().to_string();
-        let date_str = record.get(idx_date).unwrap_or("").trim();
-        let csv_category = record.get(idx_cat).unwrap_or("").trim().to_string();
-        let csv_sub = idx_sub
-            .and_then(|i| record.get(i))
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let amount_str = record.get(idx_amount).unwrap_or("").trim();
-        let type_str = record.get(idx_type).unwrap_or("").trim();
-        let member_str = record.get(idx_member).unwrap_or("").trim().to_string();
-        let location = record.get(idx_location).unwrap_or("").trim().to_string();
-
-        let date = match chrono::NaiveDate::parse_from_str(date_str, "%Y/%m/%d") {
-            Ok(d) => d,
-            Err(_) => {
-                errors.push(format!("行 {}: 无效日期 '{}'", row, date_str));
-                skipped += 1;
-                continue;
-            }
-        };
-
-        let amount = match Decimal::from_str(amount_str) {
-            Ok(a) => a,
-            Err(_) => {
-                errors.push(format!("行 {}: 无效金额 '{}'", row, amount_str));
-                skipped += 1;
-                continue;
-            }
-        };
-
-        let currency = idx_currency
-            .and_then(|i| record.get(i))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or("CNY")
-            .to_uppercase();
-        let time = match idx_time.and_then(|i| record.get(i)).map(str::trim) {
-            None | Some("") => NaiveTime::MIN,
-            Some(v) => match v
-                .parse::<NaiveTime>()
-                .or_else(|_| NaiveTime::parse_from_str(v, "%H:%M"))
-            {
-                Ok(t) => t,
-                Err(_) => {
-                    errors.push(format!("行 {row}: 无效时间 '{v}'"));
-                    skipped += 1;
-                    continue;
-                }
-            },
-        };
-        if let Err(e) = validate_amount(amount).and_then(|_| validate_currency(&currency)) {
-            errors.push(format!("行 {row}: {e}"));
-            skipped += 1;
-            continue;
-        }
-        let txn_type = match type_str {
-            "支出" => "expense",
-            "收入" => "income",
-            _ => {
-                errors.push(format!("行 {}: 无效收支类型 '{}'", row, type_str));
-                skipped += 1;
-                continue;
-            }
-        };
-
-        // Prefer the explicit 分类/子分类 columns when they match real categories
-        // (i.e. our own export format round-trips exactly). Otherwise fall back to
-        // keyword-based classification for free-form / external CSVs.
-        let direct = cat_lookup.get(&(csv_category.clone(), txn_type.to_string()));
-        let (category_id, subcategory_id) = if let Some(info) = direct {
-            let sid = if !csv_sub.is_empty() {
-                info.subs.get(&csv_sub).copied()
-            } else {
-                None
-            };
-            // Preserve an explicitly empty subcategory in an exported ledger.
-            let sid = sid.or_else(|| {
-                if idx_sub.is_some() && csv_sub.is_empty() {
-                    return None;
-                }
-                let (_, kw_sub) = classify_transaction(&csv_category, &note, txn_type);
-                kw_sub.and_then(|name| info.subs.get(name).copied())
-            });
-            (info.id, sid)
-        } else {
-            let (cat_name, sub_name) = classify_transaction(&csv_category, &note, txn_type);
-            let cat_key = (cat_name.to_string(), txn_type.to_string());
-            if let Some(info) = cat_lookup.get(&cat_key) {
-                let sid = sub_name.and_then(|name| info.subs.get(name).copied());
-                (info.id, sid)
-            } else {
-                let fallback = if txn_type == "expense" { "其他支出" } else { "其他收入" };
-                let fb_key = (fallback.to_string(), txn_type.to_string());
-                if let Some(info) = cat_lookup.get(&fb_key) {
-                    let sid = info.subs.get("其他").copied();
-                    (info.id, sid)
-                } else {
-                    errors.push(format!("行 {}: 未找到匹配分类", row));
-                    skipped += 1;
-                    continue;
-                }
-            }
-        };
-
-        let members: Vec<String> = if member_str.is_empty() {
-            vec![]
-        } else {
-            member_str
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-
-        if location.chars().count() > 255 || members.iter().any(|m| m.chars().count() > 100) {
-            errors.push(format!("行 {row}: 地点或成员名称过长"));
-            skipped += 1;
-            continue;
-        }
-        batch.push((
-            Uuid::new_v4(),
-            CreateTransactionRequest {
-                category_id,
-                subcategory_id,
-                r#type: txn_type.to_owned(),
-                amount,
-                currency,
-                date,
-                time,
-                location: (!location.is_empty()).then_some(location),
-                note: (!note.is_empty()).then_some(note),
-                members: Some(members),
-            },
-        ));
-        if batch.len() == 500 {
-            insert_batch(&mut tx, user_id, family_id, &batch).await?;
-            batch.clear();
-        }
-        imported += 1;
-    }
-    insert_batch(&mut tx, user_id, family_id, &batch).await?;
-    tx.commit().await?;
-
-    tracing::info!(
-        total = total,
-        imported = imported,
-        skipped = skipped,
-        "svc::import_csv: import completed"
-    );
-
-    Ok(ImportResult {
-        total,
-        imported,
-        skipped,
-        errors,
-    })
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+import { useRequest } from '@/hooks/useRequest';
 import { useEffect, useMemo, useState } from 'react';
 import { Plus, Pencil, Trash2, Target, Wallet, Loader2 } from 'lucide-react';
 import * as budgetsService from '@/services/budgets';
@@ -70,7 +71,7 @@ function BudgetDialog({
 
   const handleSave = async () => {
     const value = Number.parseFloat(amount);
-    if (!Number.isFinite(value) || value < 0) {
+    if (!Number.isFinite(value) || !/^\d{1,13}(\.\d{1,2})?$/.test(amount.trim())) {
       toast({ title: '请输入有效的预算金额', variant: 'destructive' });
       return;
     }
@@ -78,7 +79,7 @@ function BudgetDialog({
     try {
       const req = {
         category_id: categoryId === TOTAL_SENTINEL ? null : categoryId,
-        amount: value.toFixed(2),
+        amount: amount.trim(),
         period,
       };
       if (editing) {
@@ -324,10 +325,13 @@ export default function BudgetsPage() {
   const goalsRev = useDataStore((s) => s.goalsRev);
   const transactionsRev = useDataStore((s) => s.transactionsRev);
 
-  const [budgets, setBudgets] = useState<BudgetWithSpent[]>([]);
-  const [goals, setGoals] = useState<SavingsGoal[]>([]);
-  const [categories, setCategories] = useState<Category[]>([]);
-  const [loading, setLoading] = useState(true);
+  const budgetsRevKey = [budgetsRev, transactionsRev].join('/');
+  const budgetData = useRequest(budgetsService.listBudgets, budgetsRevKey);
+  const goalData = useRequest(budgetsService.listGoals, goalsRev);
+  const categoryData = useRequest(categoriesService.getAll, useDataStore((s) => s.categoriesRev));
+  const budgets = budgetData.data ?? [];
+  const goals = goalData.data ?? [];
+  const loading = budgetData.loading || goalData.loading || categoryData.loading;
 
   const [budgetDialogOpen, setBudgetDialogOpen] = useState(false);
   const [editingBudget, setEditingBudget] = useState<BudgetWithSpent | null>(null);
@@ -335,32 +339,9 @@ export default function BudgetsPage() {
   const [editingGoal, setEditingGoal] = useState<SavingsGoal | null>(null);
 
   const expenseCategories = useMemo(
-    () => categories.filter((c) => c.type === 'expense'),
-    [categories],
+    () => (categoryData.data ?? []).filter((c) => c.type === 'expense'),
+    [categoryData.data],
   );
-
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    Promise.all([
-      budgetsService.listBudgets(),
-      budgetsService.listGoals(),
-      categoriesService.getAll(),
-    ])
-      .then(([b, g, c]) => {
-        if (!alive) return;
-        setBudgets(b);
-        setGoals(g);
-        setCategories(c);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [budgetsRev, goalsRev, transactionsRev]);
 
   const openCreateBudget = () => {
     setEditingBudget(null);
@@ -400,6 +381,9 @@ export default function BudgetsPage() {
     }
   };
 
+  if (budgetData.failed || goalData.failed || categoryData.failed) {
+    return <p role="alert">预算或目标加载失败，请刷新重试</p>;
+  }
   if (loading) {
     return (
       <div className="flex items-center justify-center py-24">
@@ -440,13 +424,13 @@ export default function BudgetsPage() {
             {budgets.map((b) => {
               const amount = Number.parseFloat(b.amount) || 0;
               const spent = Number.parseFloat(b.spent) || 0;
-              const ratio = amount > 0 ? spent / amount : 0;
+              const ratio = amount > 0 ? spent / amount : spent > 0 ? 1 : 0;
               const remaining = amount - spent;
               const over = remaining < 0;
               return (
                 <div key={b.id} className="glass group relative flex items-center gap-4 rounded-xl p-4">
                   <ProgressRing progress={ratio} color={ringColor(ratio)} size={88} stroke={8}>
-                    <span className="text-sm font-bold tabular-nums">{Math.round(ratio * 100)}%</span>
+                    <span className="text-sm font-bold tabular-nums">{amount > 0 ? Math.round(ratio * 100) + '%' : over ? '已超支' : '零预算'}</span>
                     <span className="text-[10px] text-muted-foreground">
                       {b.period === 'monthly' ? '本月' : '本年'}
                     </span>

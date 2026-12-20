@@ -3,8 +3,8 @@ import { api } from './api';
 
 export interface SocialGiftListFilters {
   type?: 'give' | 'receive';
-  date_from?: string;
-  date_to?: string;
+  start_date?: string;
+  end_date?: string;
   page?: number;
   per_page?: number;
 }
@@ -24,17 +24,7 @@ export interface CreateSocialGiftPayload {
   kind?: SocialGiftKind | null;
 }
 
-export interface UpdateSocialGiftPayload {
-  type?: 'give' | 'receive';
-  person_name?: string;
-  relation?: string | null;
-  occasion?: string;
-  amount?: string;
-  currency?: string;
-  date?: string;
-  note?: string | null;
-  kind?: SocialGiftKind | null;
-}
+export type UpdateSocialGiftPayload = CreateSocialGiftPayload;
 
 export async function list(
   filters?: SocialGiftListFilters,
@@ -51,7 +41,7 @@ export async function create(payload: CreateSocialGiftPayload): Promise<SocialGi
 }
 
 export async function update(id: string, payload: UpdateSocialGiftPayload): Promise<SocialGift> {
-  const { data } = await api.patch<SocialGift>(`/social-gifts/${id}`, payload);
+  const { data } = await api.put<SocialGift>(`/social-gifts/${id}`, payload);
   return data;
 }
 

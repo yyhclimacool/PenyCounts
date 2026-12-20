@@ -1,6 +1,7 @@
 use axum::{
+    body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -159,24 +160,40 @@ pub async fn export_csv(
     auth: AuthUser,
     Query(filter): Query<TransactionFilter>,
 ) -> Result<impl IntoResponse, AppError> {
-    let csv = services::transaction::export_csv(&state.pool, auth.family_id, filter).await?;
+    let csv = services::transaction::export_stream(state.pool.clone(), auth.family_id, filter);
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
             (header::CONTENT_DISPOSITION, "attachment; filename=\"transactions.csv\""),
         ],
-        csv,
+        Body::from_stream(csv),
     ))
 }
 
 pub async fn import_csv(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<ImportCsvRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<ImportResult>, AppError> {
-    tracing::info!(user_id = %auth.family_id, content_len = req.content.len(), "import_csv: received request");
+    let legacy;
+    let content = match headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+    {
+        Some("text/csv") => std::str::from_utf8(&body)
+            .map_err(|_| AppError::Validation("请选择 UTF-8 编码的 CSV".into()))?,
+        Some("application/json") => {
+            legacy = serde_json::from_slice::<ImportCsvRequest>(&body)
+                .map_err(|_| AppError::Validation("无效的 CSV 请求".into()))?;
+            &legacy.content
+        }
+        _ => return Err(AppError::Validation("仅支持 CSV 或 JSON".into())),
+    };
     let result =
-        services::transaction::import_csv(&state.pool, auth.user_id, auth.family_id, &req.content).await?;
+        services::transaction::import_csv(&state.pool, auth.user_id, auth.family_id, content).await?;
     tracing::info!(
         total = result.total,
         imported = result.imported,

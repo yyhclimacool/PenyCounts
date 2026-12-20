@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cn } from '@/utils/cn';
 
 interface ProgressRingProps {
@@ -29,12 +29,8 @@ export function ProgressRing({
 }: ProgressRingProps) {
   const clamped = Math.max(0, Math.min(1, progress));
   const [shown, setShown] = useState(0);
-  const reduced = useRef(false);
 
   useEffect(() => {
-    reduced.current =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const id = requestAnimationFrame(() => setShown(clamped));
     return () => cancelAnimationFrame(id);
   }, [clamped]);
@@ -66,9 +62,7 @@ export function ProgressRing({
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={offset}
-          style={{
-            transition: reduced.current ? 'none' : 'stroke-dashoffset 0.8s cubic-bezier(0.16, 1, 0.3, 1)',
-          }}
+          className="motion-safe:transition-[stroke-dashoffset] motion-safe:duration-[800ms]"
         />
       </svg>
       {children ? (

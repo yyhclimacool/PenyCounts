@@ -16,6 +16,7 @@ struct PeriodSum {
 
 #[derive(sqlx::FromRow)]
 struct CatMonthRow {
+    category_id: Uuid,
     category_name: String,
     icon: String,
     mo: i32,
@@ -39,6 +40,7 @@ async fn period_sum(
     family_id: Uuid,
     year: i32,
     month: u32,
+    through: NaiveDate,
 ) -> Result<(Decimal, Decimal), AppError> {
     let (from, to) = stats::date_range(year, Some(month))?;
     let row = sqlx::query_as::<_, PeriodSum>(
@@ -50,7 +52,7 @@ async fn period_sum(
     )
     .bind(family_id)
     .bind(from)
-    .bind(to)
+    .bind(to.min(through + chrono::Duration::days(1)))
     .fetch_one(pool)
     .await?;
     Ok((row.income, row.expense))
@@ -80,13 +82,13 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
     let dim = days_in_month(year, month);
 
     // Current + previous month sums (previous handles year boundary).
-    let (month_income, month_expense) = period_sum(pool, family_id, year, month).await?;
+    let (month_income, month_expense) = period_sum(pool, family_id, year, month, today).await?;
     let (prev_year, prev_month) = if month == 1 {
         (year - 1, 12u32)
     } else {
         (year, month - 1)
     };
-    let (_li, last_month_expense) = period_sum(pool, family_id, prev_year, prev_month).await?;
+    let (_li, last_month_expense) = period_sum(pool, family_id, prev_year, prev_month, today).await?;
 
     let month_net = month_income - month_expense;
 
@@ -104,19 +106,11 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
         month_expense
     };
 
-    // Top expense category this month.
-    let cats =
-        stats::category_breakdown(pool, family_id, "CNY", year, Some(month), Some("expense"))
-            .await?;
-    let top = cats.first();
-    let top_category = top.map(|c| c.category_name.clone());
-    let top_category_icon = top.map(|c| c.icon.clone());
-    let top_category_amount = top.map(|c| c.total).unwrap_or_default();
-
     // Last transaction date -> gap in days.
     let last_date: Option<NaiveDate> =
-        sqlx::query_scalar("SELECT MAX(date) FROM transactions WHERE family_id = $1")
+        sqlx::query_scalar("SELECT MAX(date) FROM transactions WHERE family_id = $1 AND date <= $2")
             .bind(family_id)
+            .bind(today)
             .fetch_one(pool)
             .await?;
     let days_since_last_txn = last_date.map(|d| (today - d).num_days() as i32);
@@ -130,16 +124,9 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
         }
         NaiveDate::from_ymd_opt(sy, sm as u32, 1).unwrap()
     };
-    let end = {
-        let (ny, nm) = if month == 12 {
-            (year + 1, 1)
-        } else {
-            (year, month + 1)
-        };
-        NaiveDate::from_ymd_opt(ny, nm, 1).unwrap()
-    };
+    let end = today + chrono::Duration::days(1);
     let cat_rows = sqlx::query_as::<_, CatMonthRow>(
-        "SELECT c.name AS category_name, c.icon AS icon,
+        "SELECT c.id AS category_id, c.name AS category_name, c.icon AS icon,
                 EXTRACT(YEAR FROM t.date)::int4 AS yr,
                 EXTRACT(MONTH FROM t.date)::int4 AS mo,
                 COALESCE(SUM(t.amount), 0) AS total
@@ -147,7 +134,7 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
          JOIN categories c ON t.category_id = c.id
          WHERE t.family_id = $1 AND t.type = 'expense' AND t.currency = 'CNY'
            AND t.date >= $2 AND t.date < $3
-         GROUP BY c.name, c.icon, yr, mo",
+         GROUP BY c.id, c.name, c.icon, yr, mo",
     )
     .bind(family_id)
     .bind(start)
@@ -155,13 +142,20 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
     .fetch_all(pool)
     .await?;
 
+    let top = cat_rows.iter()
+        .filter(|r| r.yr == year && r.mo == month as i32)
+        .max_by_key(|r| r.total);
+    let top_category = top.map(|c| c.category_name.clone());
+    let top_category_icon = top.map(|c| c.icon.clone());
+    let top_category_amount = top.map(|c| c.total).unwrap_or_default();
+
     // group by category: current-month total vs avg of prior months
     use std::collections::HashMap;
-    let mut by_cat: HashMap<String, (String, f64, f64, i32)> = HashMap::new(); // name -> (icon, current, prior_sum, prior_count)
+    let mut by_cat = HashMap::new();
     for r in &cat_rows {
         let entry = by_cat
-            .entry(r.category_name.clone())
-            .or_insert((r.icon.clone(), 0.0, 0.0, 0));
+            .entry(r.category_id)
+            .or_insert((r, 0.0, 0.0, 0));
         let total = r.total.to_f64().unwrap_or(0.0);
         if r.yr == year && r.mo == month as i32 {
             entry.1 += total;
@@ -171,7 +165,7 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
         }
     }
     let mut anomalies: Vec<(String, String, f64, f64)> = Vec::new(); // (name, icon, current, ratio)
-    for (name, (icon, current, prior_sum, prior_count)) in by_cat {
+    for (category, current, prior_sum, prior_count) in by_cat.into_values() {
         if prior_count == 0 || current < 50.0 {
             continue;
         }
@@ -179,7 +173,7 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
         if avg > 0.0 {
             let ratio = current / avg;
             if ratio >= 1.8 {
-                anomalies.push((name, icon, current, ratio));
+                anomalies.push((category.category_name.clone(), category.icon.clone(), current, ratio));
             }
         }
     }
@@ -258,7 +252,8 @@ pub async fn generate(pool: &PgPool, family_id: Uuid) -> Result<InsightsResponse
     // Top category
     if let (Some(name), icon) = (top_category.clone(), top_category_icon.clone()) {
         if !top_category_amount.is_zero() {
-            let pct = top.map(|c| c.percentage).unwrap_or(0.0);
+            let pct = top_category_amount.checked_div(month_expense)
+                .and_then(|ratio| ratio.to_f64()).unwrap_or_default() * 100.0;
             cards.push(InsightCard {
                 id: "top-category".into(),
                 kind: "info".into(),

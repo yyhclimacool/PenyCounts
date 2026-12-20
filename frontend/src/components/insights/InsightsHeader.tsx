@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useRequest } from '@/hooks/useRequest';
 import {
   TrendingUp,
   Wallet,
@@ -19,7 +19,7 @@ import { useAuthStore } from '@/stores/authStore';
 import { useCountUp } from '@/hooks/useCountUp';
 import { formatCurrency } from '@/utils/format';
 import { cn } from '@/utils/cn';
-import type { InsightCard, InsightKind, InsightsResponse } from '@/types';
+import type { InsightCard, InsightKind } from '@/types';
 
 const ICON_MAP: Record<string, LucideIcon> = {
   'trending-up': TrendingUp,
@@ -95,27 +95,10 @@ function HeadlineAmount({ amount }: { amount: number }) {
 }
 
 export function InsightsHeader() {
-  const [data, setData] = useState<InsightsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
   const transactionsRev = useDataStore((s) => s.transactionsRev);
   const nickname = useAuthStore((s) => s.user?.nickname);
 
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    insightsService
-      .getInsights()
-      .then((d) => {
-        if (alive) setData(d);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [transactionsRev]);
+  const { data, loading } = useRequest(insightsService.getInsights, transactionsRev);
 
   if (loading && !data) {
     return (

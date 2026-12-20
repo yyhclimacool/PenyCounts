@@ -6,6 +6,7 @@ import {
   clearChatHistory,
   getChatHistory,
 } from '@/services/ai';
+import { useAuthStore } from '@/stores/authStore';
 import { useDataStore } from '@/stores/dataStore';
 
 export interface ChatMessageUI extends ChatMessage {
@@ -20,6 +21,8 @@ const TOOL_ACTION_LABELS: Record<string, string> = {
   update_social_gift: '修改人情',
   delete_social_gift: '删除人情',
 };
+
+let session = new AbortController();
 
 interface ChatState {
   messages: ChatMessageUI[];
@@ -56,20 +59,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   loadHistory: async () => {
     if (get().historyLoaded) return;
+    const { signal } = session;
     set({ historyLoaded: true });
     try {
-      const history = await getChatHistory();
+      const history = await getChatHistory(signal);
+      if (signal.aborted) return;
       set((s) => {
         if (s.messages.length === 0) return { messages: history };
         return { messages: [...history, ...s.messages] };
       });
     } catch {
-      /* history load failure is non-critical */
+      if (!signal.aborted) set({ historyLoaded: false });
     }
   },
 
   sendMessage: async (text) => {
     if (get().isLoading) return;
+    const { signal } = session;
     set({ isLoading: true });
 
     const userMsg: ChatMessageUI = {
@@ -95,6 +101,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       text,
       {
         onDelta: (chunk) => {
+          if (signal.aborted) return;
           full += chunk;
           const content = full;
           set((s) => {
@@ -109,6 +116,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           });
         },
         onToolResult: (data) => {
+          if (signal.aborted) return;
           if (data.summary) {
             // AI tools可创建/修改交易、成员、社交礼金，统一失效相关数据
             useDataStore.getState().invalidateTransactions();
@@ -143,6 +151,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         },
         onError: (err) => {
+          if (signal.aborted) return;
           set((s) => {
             const msgs = s.messages.slice();
             for (let i = msgs.length - 1; i >= 0; i--) {
@@ -158,6 +167,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           });
         },
         onDone: () => {
+          if (signal.aborted) return;
           set((s) => ({
             isLoading: false,
             messages: s.messages.map((m) =>
@@ -166,6 +176,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }));
         },
       },
+      signal,
     );
   },
 }));
+
+useAuthStore.subscribe((next, previous) => {
+  if (next.user?.id === previous.user?.id &&
+      next.user?.default_family_id === previous.user?.default_family_id) return;
+  session.abort();
+  session = new AbortController();
+  useChatStore.setState(useChatStore.getInitialState());
+});

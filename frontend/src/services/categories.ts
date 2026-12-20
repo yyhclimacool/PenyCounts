@@ -8,22 +8,9 @@ export interface CreateCategoryPayload {
   sort_order?: number;
 }
 
-export interface UpdateCategoryPayload {
-  name?: string;
-  type?: 'income' | 'expense';
-  icon?: string;
-  sort_order?: number;
-}
-
 export interface CreateSubcategoryPayload {
   name: string;
   icon: string;
-  sort_order?: number;
-}
-
-export interface UpdateSubcategoryPayload {
-  name?: string;
-  icon?: string;
   sort_order?: number;
 }
 
@@ -37,8 +24,8 @@ export async function create(payload: CreateCategoryPayload): Promise<Category> 
   return data;
 }
 
-export async function update(id: string, payload: UpdateCategoryPayload): Promise<Category> {
-  const { data } = await api.patch<Category>(`/categories/${id}`, payload);
+export async function update(id: string, payload: CreateCategoryPayload): Promise<Category> {
+  const { data } = await api.put<Category>(`/categories/${id}`, payload);
   return data;
 }
 
@@ -55,17 +42,16 @@ export async function createSubcategory(
 }
 
 export async function updateSubcategory(
-  categoryId: string,
   subcategoryId: string,
-  payload: UpdateSubcategoryPayload,
+  payload: CreateSubcategoryPayload,
 ): Promise<Subcategory> {
-  const { data } = await api.patch<Subcategory>(
-    `/categories/${categoryId}/subcategories/${subcategoryId}`,
+  const { data } = await api.put<Subcategory>(
+    `/subcategories/${subcategoryId}`,
     payload,
   );
   return data;
 }
 
-export async function deleteSubcategory(categoryId: string, subcategoryId: string): Promise<void> {
-  await api.delete(`/categories/${categoryId}/subcategories/${subcategoryId}`);
+export async function deleteSubcategory(subcategoryId: string): Promise<void> {
+  await api.delete(`/subcategories/${subcategoryId}`);
 }
