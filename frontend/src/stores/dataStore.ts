@@ -8,6 +8,8 @@ interface DataState {
   socialGiftsRev: number;
   budgetsRev: number;
   goalsRev: number;
+  rulesRev: number;
+  invalidateRules: () => void;
 
   invalidateFamilies: () => void;
   invalidateTransactions: () => void;
@@ -27,6 +29,8 @@ export const useDataStore = create<DataState>((set) => ({
   socialGiftsRev: 0,
   budgetsRev: 0,
   goalsRev: 0,
+  rulesRev: 0,
+  invalidateRules: () => set((s) => ({ rulesRev: s.rulesRev + 1 })),
 
   invalidateFamilies: () => set((s) => ({ familiesRev: s.familiesRev + 1 })),
   invalidateTransactions: () => set((s) => ({ transactionsRev: s.transactionsRev + 1 })),

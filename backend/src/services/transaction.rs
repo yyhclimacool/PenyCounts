@@ -77,7 +77,7 @@ pub(crate) fn validate_currency(currency: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn validate_transaction(
+pub(crate) async fn validate_transaction(
     conn: &mut PgConnection,
     family_id: Uuid,
     req: &CreateTransactionRequest,
@@ -254,6 +254,18 @@ fn filtered<'a>(
     condition!(f.currency.as_deref(), "t.currency = ");
     condition!(f.min_amount, "t.amount >= ");
     condition!(f.max_amount, "t.amount <= ");
+    if let Some(raw) = &f.ids {
+        let ids: Result<Vec<_>,_> = raw.split(',').take(100).map(Uuid::parse_str).collect();
+        q.push(" AND t.id = ANY(").push_bind(ids.unwrap_or_default()).push(")");
+    }
+    if let Some(name) = &f.category_name {
+        q.push(" AND EXISTS (SELECT FROM categories c WHERE c.id = t.category_id AND c.name = ")
+            .push_bind(name).push(")");
+    }
+    if let Some(person) = &f.social_member {
+        q.push(" AND EXISTS (SELECT FROM transaction_members m WHERE m.transaction_id = t.id AND m.member_name ILIKE ")
+            .push_bind(format!("%{person}%")).push(")");
+    }
     if f.social_only == Some(true) {
         q.push(" AND EXISTS (SELECT FROM categories c WHERE c.id = t.category_id AND c.name LIKE '%人情%')");
     }
@@ -279,8 +291,13 @@ pub async fn list_transactions(
     let (page, per_page, offset) = pagination(filter.page, filter.per_page);
     // A short non-empty page (or empty first page) already tells us the
     // exact count. Avoid a second full text/member scan for sparse searches.
+    let order = if filter.sort_by.as_deref() == Some("amount_desc") {
+        " ORDER BY t.amount DESC, t.date DESC, t.id LIMIT "
+    } else {
+        " ORDER BY t.date DESC, t.time DESC, t.id LIMIT "
+    };
     let mut data = filtered("SELECT t.* FROM transactions t", family_id, &filter)
-        .push(" ORDER BY t.date DESC, t.time DESC, t.id LIMIT ")
+        .push(order)
         .push_bind(i64::from(per_page) + 1)
         .push(" OFFSET ")
         .push_bind(offset)
@@ -312,7 +329,15 @@ pub async fn update_transaction(
     req: CreateTransactionRequest,
 ) -> Result<Transaction, AppError> {
     let mut tx = pool.begin().await?;
-    let transaction = update_transaction_in(&mut tx, user_id, family_id, txn_id, &req).await?;
+    let transaction = update_linked(&mut tx, user_id, family_id, txn_id, &req).await?;
+    tx.commit().await?;
+    Ok(transaction)
+}
+
+pub(crate) async fn update_linked(
+    tx: &mut PgConnection, user_id: Uuid, family_id: Uuid, txn_id: Uuid, req: &CreateTransactionRequest,
+) -> Result<Transaction, AppError> {
+    let transaction = update_transaction_in(tx, user_id, family_id, txn_id, req).await?;
 
     let counterpart: Option<String> = sqlx::query_scalar(
         "SELECT person_name FROM social_gifts WHERE transaction_id = $1 AND family_id = $2 FOR UPDATE",
@@ -354,7 +379,6 @@ pub async fn update_transaction(
         .await?;
     }
 
-    tx.commit().await?;
     Ok(transaction)
 }
 
@@ -370,7 +394,7 @@ pub(crate) async fn update_transaction_in(
     validate_transaction(conn, family_id, req).await?;
     let transaction = sqlx::query_as::<_, Transaction>(
         "UPDATE transactions
-         SET category_id = $1, subcategory_id = $2, type = $3, amount = $4, currency = $5,
+         SET revision = revision + 1, category_id = $1, subcategory_id = $2, type = $3, amount = $4, currency = $5,
              date = $6, time = $7, location = $8, note = $9
          WHERE id = $10 AND family_id = $11
          RETURNING *",

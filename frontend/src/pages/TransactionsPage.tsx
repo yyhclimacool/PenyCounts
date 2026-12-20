@@ -49,6 +49,7 @@ import { useDataStore } from '@/stores/dataStore';
 import type { Transaction, Category, Member } from '@/types';
 import { formatCurrency } from '@/utils/format';
 import { cn } from '@/utils/cn';
+import { findDuplicate } from '@/services/bookings';
 import { useRequest } from '@/hooks/useRequest';
 import { useToast } from '@/hooks/useToast';
 import { DatePicker } from '@/components/ui/date-picker';
@@ -84,7 +85,27 @@ const defaultForm: FormState = {
 };
 
 export default function TransactionsPage() {
+  const [params] = useSearchParams();
+  const query = params.get('from') === 'ai' ? params.toString() : '';
+  return <TransactionList key={query} query={query} />;
+}
+
+function TransactionList({ query }: { query: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const aiFilters = useMemo(() => {
+    if (!query) return null;
+    const params = new URLSearchParams(query);
+    const get = (key: string) => params.get(key) || undefined;
+    const type = get('type');
+    return {
+      ids: get('ids'), type: type === 'expense' || type === 'income' ? type : undefined,
+      category_id: get('category_id'), subcategory_id: get('subcategory_id'),
+      category_name: get('category_name'), sort_by: get('sort_by'), currency: get('currency'),
+      start_date: get('start_date'), end_date: get('end_date'), search: get('search'),
+      member_name: get('member_name'), social_member: get('social_member'),
+      social_only: get('social_only') === 'true' || undefined,
+    } satisfies transactionsService.TransactionListFilters;
+  }, [query]);
   const { addToast } = useToast();
 
   const [page, setPage] = useState(1);
@@ -126,7 +147,7 @@ export default function TransactionsPage() {
   const categoriesRev = useDataStore((s) => s.categoriesRev);
   const membersRev = useDataStore((s) => s.membersRev);
 
-  const filters = useMemo(() => ({
+  const filters = useMemo(() => aiFilters ?? ({
     type: filterType === 'income' || filterType === 'expense' ? filterType : undefined,
     category_id: filterCategoryId !== 'all' ? filterCategoryId : undefined,
     subcategory_id: filterSubcategoryId !== 'all' ? filterSubcategoryId : undefined,
@@ -137,7 +158,7 @@ export default function TransactionsPage() {
     max_amount: maxAmount || undefined,
     search: searchText.trim() || undefined,
   } satisfies transactionsService.TransactionListFilters), [
-    filterType, filterCategoryId, filterSubcategoryId, filterMember,
+    aiFilters, filterType, filterCategoryId, filterSubcategoryId, filterMember,
     dateFrom, dateTo, minAmount, maxAmount, searchText,
   ]);
 
@@ -312,6 +333,13 @@ export default function TransactionsPage() {
         await transactionsService.update(editingTx.id, payload);
         addToast({ title: '交易已更新' });
       } else {
+        const existing = await findDuplicate(payload);
+        if (existing && !window.confirm([
+          '可能重复，已有一笔相似交易',
+          [existing.date, existing.time.slice(0, 5), existing.author].join(' · '),
+          [existing.note, formatCurrency(existing.amount, existing.currency)].filter(Boolean).join(' · '),
+          '确定仍要新增这笔交易吗？取消可保留表单。',
+        ].join('\n'))) return;
         await transactionsService.create(payload);
         addToast({ title: '交易已添加' });
       }
@@ -516,8 +544,21 @@ export default function TransactionsPage() {
         </details>
       )}
 
-      {/* Filters Toolbar */}
-      <Card>
+      {/* AI links are independent of the user's saved date filters. */}
+      {aiFilters ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/40 px-4 py-3 text-sm">
+          <strong>{aiFilters.ids ? 'AI 账单' : 'AI 查账明细'}</strong>
+          <span className="min-w-0 flex-1 break-words text-muted-foreground">
+            {[aiFilters.start_date, aiFilters.end_date, aiFilters.type && (aiFilters.type === 'expense' ? '支出' : '收入'),
+              aiFilters.social_only && '人情', aiFilters.social_member ?? aiFilters.member_name,
+              aiFilters.category_name ?? categories.find((c) => c.id === aiFilters.category_id)?.name,
+              categories.flatMap((c) => c.subcategories ?? []).find((s) => s.id === aiFilters.subcategory_id)?.name,
+              aiFilters.currency, aiFilters.search, aiFilters.sort_by === 'amount_desc' && '金额降序',
+            ].filter(Boolean).join(' · ')}
+          </span>
+          <Button size="sm" variant="outline" onClick={() => setSearchParams({})}>退出查账</Button>
+        </div>
+      ) : <Card>
         <CardContent className="p-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div>
@@ -677,7 +718,7 @@ export default function TransactionsPage() {
             </div>
           )}
         </CardContent>
-      </Card>
+      </Card>}
 
       {/* Transaction List */}
       {loading ? (

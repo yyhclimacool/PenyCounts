@@ -95,7 +95,7 @@ pub fn ledger_subcategory(gift_type: &str, kind: Option<&str>) -> &'static str {
 }
 
 /// Ledger note for a booked gift, e.g. "婚礼红包" or "生日 · 黄丹丹买的补品".
-fn ledger_note(occasion: &str, note: Option<&str>, kind: Option<&str>) -> Option<String> {
+pub(crate) fn ledger_note(occasion: &str, note: Option<&str>, kind: Option<&str>) -> Option<String> {
     let occasion = (occasion != "其他").then_some(occasion);
     match (occasion, note.map(str::trim).filter(|n| !n.is_empty())) {
         (Some(o), Some(n)) if n.contains(o) => Some(n.to_string()),
@@ -148,7 +148,7 @@ where
     Ok(target)
 }
 
-fn validate(req: &CreateSocialGiftRequest) -> Result<(), AppError> {
+pub(crate) fn validate(req: &CreateSocialGiftRequest) -> Result<(), AppError> {
     if req.r#type != "give" && req.r#type != "receive" {
         return Err(AppError::Validation(
             "Type must be 'give' or 'receive'".to_string(),
@@ -172,7 +172,7 @@ fn validate(req: &CreateSocialGiftRequest) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn insert_gift(
+pub(crate) async fn insert_gift(
     conn: &mut PgConnection,
     user_id: Uuid,
     family_id: Uuid,

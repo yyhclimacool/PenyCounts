@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod booking;
 pub mod auth;
 pub mod budget;
 pub mod categories;
@@ -167,6 +168,13 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
             "/api/stats/yearly-trend",
             axum::routing::get(stats::yearly_trend),
         )
+        .route("/api/ai/bookings/{id}", axum::routing::post(booking::change))
+        .route("/api/ai/duplicates", axum::routing::post(booking::duplicate))
+        .route(
+            "/api/ai/merchant-rules",
+            axum::routing::get(booking::rules).put(booking::remember),
+        )
+        .route("/api/ai/merchant-rules/{id}", axum::routing::delete(booking::forget))
         // Insights (home dashboard)
         .route("/api/insights", axum::routing::get(insights::get_insights))
         .route("/api/streak", axum::routing::get(streak::get_streak))

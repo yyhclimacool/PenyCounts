@@ -54,6 +54,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { MerchantRules } from '@/components/chat/MerchantRules';
 import { useAuthStore } from '@/stores/authStore';
 import { useDataStore } from '@/stores/dataStore';
 import * as aiService from '@/services/ai';
@@ -1035,6 +1036,8 @@ export default function SettingsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <MerchantRules />
 
       {/* LLM Configuration */}
       <Card>

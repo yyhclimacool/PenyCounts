@@ -16,7 +16,8 @@ use crate::models::{
     OcrResult, SaveReportRequest,
 };
 use crate::services::ai_tools::{self, ToolContext, ToolKind};
-use crate::services::{social_gift, stats};
+use crate::services::{booking, social_gift, stats};
+use crate::middleware::AuthUser;
 
 // ── LLM config CRUD ──────────────────────────────────────────────────
 
@@ -354,7 +355,7 @@ fn build_system_prompt(now: &DateTime<FixedOffset>, categories: &str, members: &
          ## 可用分类（含子分类）:\n{categories}\n\n\
          ## 已有人员:\n{members}\n\n\
          ## 工具选择\n\
-         1. 普通收支 → create_transaction。一次描述多笔时，每笔分别调用一次（可在同一轮并行发起），全部完成后用列表汇总\n\
+         1. 普通收支 → create_transaction。一次描述多笔时，所有新增必须在同一轮工具调用中给全，每笔调用一次。新增和改删分开处理。系统会展示卡片并确认，禁止口头声称已入账，全部完成后用列表汇总\n\
          2. **人情往来**（给某人或收到某人的红包、礼金、随份子、压岁钱、见面礼、送礼物等，有明确的对方）→ create_social_gift。它会自动记一笔「人情往来/人情收入」账单（对方记为人员）并登记到人情簿，**不要再为同一笔调用 create_transaction**。没有具体对方的（如慈善捐款、请客吃饭）按普通收支记\n\
          3. 查账 → query_transactions；查人情 → query_social_gifts（包含人情分类下的全部账单）\n\
          4. 改/删普通账单 → 先 query_transactions 拿到 ID，再 update_transaction / delete_transaction\n\
@@ -365,6 +366,7 @@ fn build_system_prompt(now: &DateTime<FixedOffset>, categories: &str, members: &
          - type: income 或 expense，按语义判断\n\
          - category_name 必须从上面的分类中选，且分类类型要与 type 一致；subcategory_name 只能选该分类名下列出的子分类\n\
          - date: YYYY-MM-DD。「今天」= {today}，「昨天」= {yesterday}；没说日期默认今天；用户给了具体时刻（如 10:28）就填 time\n\
+         - merchant 仅提取用户说出的商家原名。明确指定分类时设置 explicit_category=true。多笔在未确认前都是草稿，不能操作正式交易来修改草稿。\n\
          - members: 涉及的人员（付款人、使用人等），只填姓名\n\
          - 分类之外的细节（商家、物品、地点、谁买的等）写进 note\n\
          - 缺少金额或无法判断收支方向时先追问，不要瞎猜\n\n\
@@ -434,6 +436,16 @@ fn replay_history(rows_newest_first: Vec<ChatMessage>) -> Vec<Value> {
             _ => {
                 if !msg.content.trim().is_empty() {
                     msgs.push(json!({ "role": "user", "content": msg.content }));
+                    if let Some(batch) = msg.booking {
+                        let context = json!({
+                            "state":batch["state"],"id":batch["id"],"version":batch["version"],
+                            "items":batch["items"].as_array().into_iter().flatten().map(|i|json!({
+                                "transaction_id":i["transaction_id"],"undone":i["undone"],
+                                "amount":i["entry"]["amount"],"note":i["entry"]["note"]
+                            })).collect::<Vec<_>>()
+                        });
+                        msgs.push(json!({"role":"assistant","content":format!("记账卡片（pending 为未入账草稿，recorded 为已入账，undone 为已撤销）：{context}")}));
+                    }
                 }
             }
         }
@@ -609,6 +621,22 @@ fn spawn_persist(ctx: &ToolContext, base: DateTime<Utc>, seq: &mut i64, rows: Ve
     });
 }
 
+async fn book_turn(
+    ctx: &ToolContext, tree: &ai_tools::CategoryTree, id: Uuid, message: &str, calls: &[PendingToolCall],
+) -> Result<booking::Booking, String> {
+    if calls.len() > 50 || calls.iter().any(|c| !matches!(c.name.as_str(), "create_transaction" | "create_social_gift")) {
+        return Err("本次没有入账。请将新增与其他操作分开发送，每次不超过 50 笔".into());
+    }
+    let mut items=Vec::with_capacity(calls.len());
+    for (index,call) in calls.iter().enumerate() {
+        let item = ai_tools::prepare_entry(ctx,tree,&call.name,&call.args,message).await
+            .map_err(|e| format!("第 {} 笔需要核对，整批未入账。{e}",index+1))?;
+        items.push(item);
+    }
+    let auth = AuthUser { user_id:ctx.user_id, family_id:ctx.family_id };
+    booking::start(&ctx.pool,&auth,id,items).await.map_err(|e|e.to_string())
+}
+
 /// HTTP client for streaming LLM calls.
 fn llm_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -663,6 +691,7 @@ pub async fn chat_stream(
     pool: &PgPool,
     user_id: Uuid,
     family_id: Uuid,
+    request_id: Uuid,
     message: String,
     tz_offset_minutes: Option<i32>,
 ) -> Result<impl futures::Stream<Item = Result<Event, Infallible>>, AppError> {
@@ -678,11 +707,11 @@ pub async fn chat_stream(
         AppError::BadRequest("No active LLM configuration. Please configure one first.".to_string())
     })?;
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO chat_messages (id, user_id, family_id, role, content, created_at)
-         VALUES ($1, $2, $3, 'user', $4, $5)",
+         VALUES ($1, $2, $3, 'user', $4, $5) ON CONFLICT (id) DO NOTHING",
     )
-    .bind(Uuid::new_v4())
+    .bind(request_id)
     .bind(user_id)
     .bind(family_id)
     .bind(&message)
@@ -690,6 +719,9 @@ pub async fn chat_stream(
     .execute(pool)
     .await?;
 
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::Conflict("这条消息已经提交，请查看聊天记录".into()));
+    }
     let now = user_now(tz_offset_minutes);
     let tree = ai_tools::CategoryTree::load(pool, family_id).await?;
     let members = sqlx::query_as::<_, Member>(
@@ -790,6 +822,7 @@ pub async fn chat_stream(
             let mut buf: Vec<u8> = Vec::new();
             let mut body = response.bytes_stream();
             let mut finished = false;
+            let mut complete = false;
 
             while !finished {
                 let lines = match body.next().await {
@@ -810,10 +843,21 @@ pub async fn chat_stream(
                 for line in lines {
                     let Some(data) = sse_data(&line) else { continue };
                     if data == "[DONE]" {
+                        complete = true;
                         finished = true;
                         break;
                     }
-                    let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
+                    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+                        stream_error = Some("模型响应不完整，请核对后重试".into());
+                        break;
+                    };
+                    if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
+                        if !matches!(reason,"stop"|"tool_calls"|"function_call") {
+                            stream_error = Some("模型输出被截断，未执行本轮操作".into());
+                            break;
+                        }
+                        complete = true;
+                    }
                     if let Some(err) = provider_error(&chunk) {
                         stream_error = Some(format!("LLM API 错误: {err}"));
                         finished = true;
@@ -857,6 +901,10 @@ pub async fn chat_stream(
                 break;
             }
 
+            if !pending.is_empty() && (!complete || pending.values().any(|c| c.name.is_empty())) {
+                yield Ok(Event::default().event("error").data("记账请求不完整，未执行本轮操作"));
+                break;
+            }
             let calls = finalize_tool_calls(pending);
 
             // No tool calls → this turn's prose is the final answer.
@@ -883,6 +931,19 @@ pub async fn chat_stream(
             }
 
             tracing::debug!(iteration, count = calls.len(), "agent loop: executing tool calls");
+
+            if calls.iter().any(|c| matches!(c.name.as_str(),"create_transaction"|"create_social_gift")) {
+                match book_turn(&ctx,&tree,request_id,&message,&calls).await {
+                    Ok(batch) => {
+                        let data=json!({"success":true,"booking":batch});
+                        yield Ok(Event::default().event("tool_result").data(data.to_string()));
+                    }
+                    Err(err) => {
+                        yield Ok(Event::default().event("error").data(err));
+                    }
+                }
+                break;
+            }
 
             let tc_json: Vec<Value> = calls.iter().map(PendingToolCall::to_json).collect();
             let mut assistant_msg = json!({ "role": "assistant", "tool_calls": tc_json });
@@ -914,6 +975,17 @@ pub async fn chat_stream(
                 } else {
                     tracing::debug!(tool = %call.name, "agent loop: executing tool");
                     let outcome = ai_tools::execute(&ctx, &call.name, &call.args).await;
+                    if let Ok(out) = &outcome {
+                        if let Some(link) = &out.link {
+                            let stored = sqlx::query(
+                                "UPDATE chat_messages SET ledger_links=COALESCE(ledger_links,'[]'::jsonb) || jsonb_build_array($2::jsonb)
+                                 WHERE id=$1 AND family_id=$3 AND user_id=$4")
+                                .bind(request_id).bind(link).bind(ctx.family_id).bind(ctx.user_id).execute(&ctx.pool).await;
+                            if stored.is_err() { tracing::warn!("failed to remember ledger link"); }
+                            let data=json!({"success":true,"link":link});
+                            yield Ok(Event::default().event("tool_result").data(data.to_string()));
+                        }
+                    }
                     if kind == ToolKind::Write {
                         let payload = match &outcome {
                             Ok(out) => json!({ "success": true, "tool": call.name, "summary": out.text }),
@@ -1614,6 +1686,8 @@ mod tests {
             id: Uuid::new_v4(),
             user_id: Uuid::nil(),
             family_id: Uuid::nil(),
+            booking: None,
+            ledger_links: None,
             role: role.to_string(),
             content: content.to_string(),
             tool_calls: None,

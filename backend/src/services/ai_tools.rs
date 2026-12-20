@@ -14,7 +14,7 @@ use crate::models::{
     Transaction,
 };
 use crate::services::social_gift::{self, LedgerTarget};
-use crate::services::{stats, transaction};
+use crate::services::{booking, stats, transaction};
 
 /// Marks the record-id line appended to write results for the model; the chat
 /// history view strips it so users never see raw UUIDs.
@@ -54,15 +54,21 @@ pub fn tool_kind(name: &str) -> ToolKind {
 pub struct ToolOutput {
     pub text: String,
     pub record_id: Option<Uuid>,
+    pub link: Option<Value>,
 }
 
 impl ToolOutput {
     fn new(text: String) -> Self {
-        Self { text, record_id: None }
+        Self { text, record_id: None, link: None }
     }
 
     fn with_id(text: String, id: Uuid) -> Self {
-        Self { text, record_id: Some(id) }
+        Self { text, record_id: Some(id), link: Some(json!({"label":"查看账单", "filters":{"ids":id}})) }
+    }
+
+    fn with_link(mut self, label: &str, filters: Value) -> Self {
+        self.link = Some(json!({"label":label, "filters":filters}));
+        self
     }
 
     pub fn for_model(&self) -> String {
@@ -76,12 +82,11 @@ impl ToolOutput {
 pub async fn execute(ctx: &ToolContext, name: &str, raw_args: &str) -> Result<ToolOutput, String> {
     let args = parse_args(raw_args)?;
     match name {
-        "create_transaction" => create_transaction(ctx, &args).await,
+        "create_transaction" | "create_social_gift" => Err("新增账单必须经过批次校验".into()),
         "query_transactions" => query_transactions(ctx, &args).await,
         "update_transaction" => update_transaction(ctx, &args).await,
         "delete_transaction" => delete_transaction(ctx, &args).await,
         "get_statistics" => get_statistics(ctx, &args).await,
-        "create_social_gift" => create_social_gift(ctx, &args).await,
         "query_social_gifts" => query_social_gifts(ctx, &args).await,
         "update_social_gift" => update_social_gift(ctx, &args).await,
         "delete_social_gift" => delete_social_gift(ctx, &args).await,
@@ -127,6 +132,8 @@ pub fn definitions() -> Value {
                 "date": date("日期（可选，默认今天）"),
                 "time": { "type": "string", "description": "时间 HH:MM（可选，用户说了具体时刻才填，默认当前时间）" },
                 "members": { "type": "array", "items": { "type": "string" }, "description": "涉及的人员姓名（可选），如付款人、使用人" },
+                "merchant": { "type": "string", "description": "用户原话中的商家名，未提到请省略，不得推测" },
+                "explicit_category": { "type": "boolean", "description": "仅当用户明确指定分类时为 true，否则为 false" },
                 "note": { "type": "string", "description": "备注（可选）：商家、物品、地点等补充信息" },
                 "currency": { "type": "string", "description": "币种代码（可选，默认 CNY）" }
             }),
@@ -576,53 +583,58 @@ impl CategoryTree {
 
 // ── Transactions ─────────────────────────────────────────────────────
 
-async fn create_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
-    let txn_type = txn_type(arg_str(args, "type").ok_or("缺少收支类型 type")?)?;
-    let amount = arg_amount(args, "amount")?.ok_or("缺少金额 amount")?;
-    let category_name = arg_str(args, "category_name").ok_or("缺少分类 category_name")?;
+/// Resolve all create calls first. No ledger write occurs until the whole turn
+/// has passed validation, including any linked social gifts.
+pub async fn prepare_entry(
+    ctx: &ToolContext, tree: &CategoryTree, tool: &str, raw: &str, message: &str,
+) -> Result<booking::Item, String> {
+    let args = parse_args(raw)?;
+    let args = &args;
+    let amount = arg_amount(args, "amount")?.ok_or("缺少金额")?;
     let date = arg_date(args, "date")?.unwrap_or_else(|| ctx.now.date_naive());
     let time = arg_time(args, "time").unwrap_or_else(|| ctx.now.time());
-    let currency = arg_str(args, "currency").map_or_else(|| "CNY".to_string(), str::to_uppercase);
+    let currency = arg_str(args, "currency").unwrap_or("CNY").to_uppercase();
     let note = arg_str(args, "note").map(String::from);
-    let members = arg_list(args, "members").unwrap_or_default();
-
-    let tree = CategoryTree::load(&ctx.pool, ctx.family_id).await.map_err(db_err)?;
-    let (category, sub) = tree.resolve(txn_type, category_name, arg_str(args, "subcategory_name"))?;
-
-    let txn = transaction::create_transaction(
-        &ctx.pool,
-        ctx.user_id,
-        ctx.family_id,
-        CreateTransactionRequest {
-            category_id: category.id,
-            subcategory_id: sub.map(|s| s.id),
-            r#type: txn_type.to_string(),
-            amount,
-            currency: currency.clone(),
-            date,
-            time,
-            location: None,
-            note: note.clone(),
-            members: (!members.is_empty()).then(|| members.clone()),
-        },
-    )
-    .await
-    .map_err(|e| format!("创建交易失败: {e}"))?;
-    tracing::info!(txn_id = %txn.id, "AI: transaction created");
-
-    let mut lines = vec![
-        "✅ 记账成功！".to_string(),
-        format!("{} {} {}", type_label(txn_type), money(amount), currency),
-        format!("分类: {}", tree.path(category.id, sub.map(|s| s.id))),
-        format!("日期: {} {}", date, time.format("%H:%M")),
-    ];
-    if !members.is_empty() {
-        lines.push(format!("成员: {}", members.join("、")));
+    if tool == "create_social_gift" {
+        let gift_type = gift_type_arg(args)?.ok_or("缺少人情方向")?;
+        let person = arg_str(args, "person_name").ok_or("缺少对方姓名")?;
+        let (occasion, extra) = social_gift::normalize_occasion(arg_str(args, "occasion"));
+        let kind = kind_arg(args);
+        let target = social_gift::ledger_target(&ctx.pool, ctx.family_id, gift_type,
+            social_gift::ledger_subcategory(gift_type, kind.as_deref())).await.map_err(db_err)?
+            .ok_or("找不到对应的人情分类")?;
+        let gift = CreateSocialGiftRequest {
+            r#type: gift_type.into(), person_name: person.into(), amount, date,
+            currency: currency.clone(), relation: arg_str(args,"relation").map(social_gift::normalize_relation),
+            occasion, note: join_note(extra.as_deref(), note.as_deref()), kind,
+        };
+        social_gift::validate(&gift).map_err(db_err)?;
+        let mut item = booking::Item::new(CreateTransactionRequest {
+            category_id: target.category_id, subcategory_id: target.subcategory_id,
+            r#type: social_gift::ledger_type(gift_type).into(), amount, currency, date, time,
+            members: Some(vec![person.into()]), location: None,
+            note: social_gift::ledger_note(&gift.occasion, gift.note.as_deref(), gift.kind.as_deref()),
+        });
+        item.gift = Some(gift);
+        return Ok(item);
     }
-    if let Some(n) = &note {
-        lines.push(format!("备注: {n}"));
-    }
-    Ok(ToolOutput::with_id(format!("\n\n{}", lines.join("\n")), txn.id))
+    let kind = txn_type(arg_str(args, "type").ok_or("缺少收支类型")?)?;
+    let name = arg_str(args, "category_name").ok_or("缺少分类")?;
+    let sub_name = arg_str(args, "subcategory_name");
+    let (category, sub) = tree.resolve(kind, name, sub_name)?;
+    let explicit = args["explicit_category"].as_bool().unwrap_or(false)
+        || message.contains(name) || sub_name.is_some_and(|s|message.contains(s));
+    let merchant = arg_str(args, "merchant").or(note.as_deref())
+        .filter(|m| m.chars().count() <= 100 && message.to_lowercase().contains(&m.to_lowercase()))
+        .map(String::from);
+    let mut item = booking::Item::new(CreateTransactionRequest {
+        category_id: category.id, subcategory_id: sub.map(|s| s.id), r#type: kind.into(),
+        amount, currency, date, time, members: arg_list(args, "members"),
+        note: note.or_else(||merchant.clone()), location: None,
+    });
+    item.merchant = merchant;
+    booking::classify(&ctx.pool,ctx.family_id,&mut item,explicit).await.map_err(db_err)?;
+    Ok(item)
 }
 
 const TXN_FILTER: &str = "t.family_id = $1
@@ -777,7 +789,11 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         "查询结果（{start} 至 {end}，{sort_label}）:\n该范围共 {total_count} 条，本次返回 {} 条\n{summary}\n\n明细:\n{}{truncated}",
         rows.len(),
         if lines.is_empty() { "无记录".to_string() } else { lines.join("\n") },
-    )))
+    )).with_link(&format!("查看明细 · {total_count} 笔"), json!({
+        "start_date":start, "end_date":end, "category_id":category_id,
+        "subcategory_id":subcategory_id, "type":type_filter, "member_name":member,
+        "search":keyword, "sort_by":sort_by,
+    })))
 }
 
 async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
@@ -1029,7 +1045,13 @@ async fn get_statistics(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, S
         }
         other => return Err(format!("不支持的统计类型: {other}")),
     };
-    Ok(ToolOutput::new(format!("币种 {currency}\n{text}")))
+    let trend = stat_type == "monthly_trend";
+    let (from, until) = stats::date_range(year, if trend {None} else {month}).map_err(db_err)?;
+    Ok(ToolOutput::new(format!("币种 {currency}\n{text}")).with_link("查看统计明细", json!({
+        "start_date": from, "end_date": until.pred_opt(), "currency": currency,
+        "type": (!trend).then_some(kind),
+        "category_name": if stat_type == "subcategory_breakdown" { arg_str(args,"category_name") } else {None},
+    })))
 }
 
 // ── 人情往来 ──────────────────────────────────────────────────────────
@@ -1064,43 +1086,6 @@ fn gift_summary(title: &str, gift: &SocialGift, ledger: Option<&LedgerTarget>) -
         (None, None) => lines.push("⚠️ 未找到人情分类，仅登记到人情簿，未生成账单".to_string()),
     }
     format!("\n\n{}", lines.join("\n"))
-}
-
-async fn create_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
-    let gift_type = gift_type_arg(args)?.ok_or("缺少 type：give（送出）或 receive（收到）")?;
-    let person_name = arg_str(args, "person_name").ok_or("缺少对方姓名 person_name")?;
-    let amount = arg_amount(args, "amount")?.ok_or("缺少金额 amount")?;
-    let date = arg_date(args, "date")?.unwrap_or_else(|| ctx.now.date_naive());
-    let time = arg_time(args, "time").unwrap_or_else(|| ctx.now.time());
-    let (occasion, occasion_extra) = social_gift::normalize_occasion(arg_str(args, "occasion"));
-    let relation = arg_str(args, "relation").map(social_gift::normalize_relation);
-    let note = join_note(occasion_extra.as_deref(), arg_str(args, "note"));
-
-    let (gift, ledger) = social_gift::create_social_gift(
-        &ctx.pool,
-        ctx.user_id,
-        ctx.family_id,
-        CreateSocialGiftRequest {
-            r#type: gift_type.to_string(),
-            person_name: person_name.to_string(),
-            relation,
-            occasion,
-            amount,
-            currency: arg_str(args, "currency").unwrap_or("CNY").to_uppercase(),
-            date,
-            note,
-            kind: kind_arg(args),
-        },
-        time,
-    )
-    .await
-    .map_err(|e| format!("记录人情往来失败: {e}"))?;
-    tracing::info!(gift_id = %gift.id, txn_id = ?gift.transaction_id, "AI: social gift booked");
-
-    Ok(ToolOutput::with_id(
-        gift_summary("✅ 人情记录成功！", &gift, ledger.as_ref()),
-        gift.transaction_id.unwrap_or(gift.id),
-    ))
 }
 
 /// A 人情簿 record addressed either by its own id or by its ledger entry's id.
@@ -1484,7 +1469,10 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     if truncated {
         out.push_str(&format!("\n\n（记录较多，仅返回最近 {QUERY_ROW_CAP} 条，可缩小时间范围或按人查询）"));
     }
-    Ok(ToolOutput::new(out))
+    Ok(ToolOutput::new(out).with_link("查看关联人情账单", json!({
+        "start_date":start,"end_date":end, "social_only":true,
+        "social_member":person, "type":gift_type.map(social_gift::ledger_type),
+    })))
 }
 
 /// Given/received per counterpart, using member shares for split entries.

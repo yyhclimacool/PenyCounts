@@ -55,6 +55,7 @@ export interface Subcategory {
 }
 
 export interface Transaction {
+  revision: number;
   id: string;
   user_id: string;
   category_id: string;
@@ -111,6 +112,9 @@ export interface LlmConfig {
 }
 
 export interface ChatMessage {
+  user_id?: string;
+  booking?: import('@/services/bookings').Booking;
+  ledger_links?: import('@/services/bookings').LedgerLink[];
   id: string;
   role: 'user' | 'assistant';
   content: string;

@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 
+import type { Booking } from '@/services/bookings';
+import { useToast } from '@/hooks/useToast';
 import type { ChatMessage } from '@/types';
 import {
   chat as streamChat,
@@ -24,7 +26,15 @@ const TOOL_ACTION_LABELS: Record<string, string> = {
 
 let session = new AbortController();
 
+function refreshLedger() {
+  const data = useDataStore.getState();
+  data.invalidateTransactions();
+  data.invalidateMembers();
+  data.invalidateSocialGifts();
+}
+
 interface ChatState {
+  applyBooking: (booking: Booking, refresh: boolean) => void;
   messages: ChatMessageUI[];
   isOpen: boolean;
   isLoading: boolean;
@@ -44,16 +54,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setOpen: (isOpen) => set({ isOpen }),
 
+  applyBooking: (booking, refresh) => {
+    set((state) => ({
+      messages: state.messages.map((msg) => msg.id === booking.id &&
+        (msg.booking?.version ?? 0) < booking.version ? { ...msg, booking } : msg),
+    }));
+    if (refresh) refreshLedger();
+  },
+
   clearMessages: async () => {
-    // Clear UI immediately so the user gets instant feedback. historyLoaded
-    // stays true to prevent loadHistory() from re-fetching stale messages.
-    set({ messages: [], historyLoaded: true, isLoading: false });
+    if (get().isLoading) return;
+    const { signal } = session;
+    set({ isLoading: true });
     try {
-      // Also wipe the server-side chat history, otherwise the next message
-      // would still send the old conversation as context to the model.
       await clearChatHistory();
+      if (signal.aborted) return;
+      session.abort();
+      session = new AbortController();
+      set({ messages: [], historyLoaded: true, isLoading: false });
     } catch {
-      /* clearing server history failed; UI is already cleared */
+      if (signal.aborted) return;
+      set({ isLoading: false });
+      useToast.getState().toast({ title: '清空聊天记录失败', variant: 'destructive' });
     }
   },
 
@@ -66,7 +88,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (signal.aborted) return;
       set((s) => {
         if (s.messages.length === 0) return { messages: history };
-        return { messages: [...history, ...s.messages] };
+        const ids = new Set(s.messages.map((msg) => msg.id));
+        return { messages: [...history.filter((msg) => !ids.has(msg.id)), ...s.messages] };
       });
     } catch {
       if (!signal.aborted) set({ historyLoaded: false });
@@ -81,6 +104,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const userMsg: ChatMessageUI = {
       id: crypto.randomUUID(),
       role: 'user',
+      user_id: useAuthStore.getState().user?.id,
       content: text,
       created_at: new Date().toISOString(),
     };
@@ -97,82 +121,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     let full = '';
 
+    const updateReply = (content: string) => {
+      if (signal.aborted) return;
+      set((state) => ({
+        messages: state.messages.map((msg) => msg.id === assistantMsg.id ? { ...msg, content } : msg),
+      }));
+    };
+
     await streamChat(
       text,
       {
+        requestId: userMsg.id,
         onDelta: (chunk) => {
-          if (signal.aborted) return;
           full += chunk;
-          const content = full;
-          set((s) => {
-            const msgs = s.messages.slice();
-            for (let i = msgs.length - 1; i >= 0; i--) {
-              if (msgs[i].isStreaming) {
-                msgs[i] = { ...msgs[i], content };
-                break;
-              }
-            }
-            return { messages: msgs };
-          });
+          updateReply(full);
         },
         onToolResult: (data) => {
           if (signal.aborted) return;
+          if (data.booking) {
+            get().applyBooking(data.booking, data.booking.state === 'recorded');
+            full = '';
+            updateReply('');
+          }
+          const link = data.link;
+          if (link) {
+            set((state) => ({
+              messages: state.messages.map((msg) => msg.id === userMsg.id
+                ? { ...msg, ledger_links: [...(msg.ledger_links ?? []), link] } : msg),
+            }));
+          }
           if (data.summary) {
-            // AI tools可创建/修改交易、成员、社交礼金，统一失效相关数据
-            useDataStore.getState().invalidateTransactions();
-            useDataStore.getState().invalidateMembers();
-            useDataStore.getState().invalidateSocialGifts();
+            refreshLedger();
             full += data.summary;
-            const content = full;
-            set((s) => {
-              const msgs = s.messages.slice();
-              for (let i = msgs.length - 1; i >= 0; i--) {
-                if (msgs[i].isStreaming) {
-                  msgs[i] = { ...msgs[i], content };
-                  break;
-                }
-              }
-              return { messages: msgs };
-            });
           } else if (data.error) {
             const action = (data.tool && TOOL_ACTION_LABELS[data.tool]) || '操作';
-            full += `\n\n${action}失败: ${data.error}`;
-            const content = full;
-            set((s) => {
-              const msgs = s.messages.slice();
-              for (let i = msgs.length - 1; i >= 0; i--) {
-                if (msgs[i].isStreaming) {
-                  msgs[i] = { ...msgs[i], content };
-                  break;
-                }
-              }
-              return { messages: msgs };
-            });
+            full += '\n\n' + action + '失败 ' + data.error;
           }
+          updateReply(full);
         },
-        onError: (err) => {
-          if (signal.aborted) return;
-          set((s) => {
-            const msgs = s.messages.slice();
-            for (let i = msgs.length - 1; i >= 0; i--) {
-              if (msgs[i].isStreaming) {
-                msgs[i] = {
-                  ...msgs[i],
-                  content: full || `抱歉，发生了错误：${err.message}`,
-                };
-                break;
-              }
-            }
-            return { messages: msgs };
-          });
-        },
+        onError: (err) => updateReply([full, err.message].filter(Boolean).join('\n\n')),
         onDone: () => {
           if (signal.aborted) return;
-          set((s) => ({
+          set((state) => ({
             isLoading: false,
-            messages: s.messages.map((m) =>
-              m.isStreaming ? { ...m, isStreaming: false } : m,
-            ),
+            messages: state.messages.filter((msg) => msg.id !== assistantMsg.id || msg.content)
+              .map((msg) => msg.id === assistantMsg.id ? { ...msg, isStreaming: false } : msg),
           }));
         },
       },

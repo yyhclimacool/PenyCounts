@@ -137,6 +137,8 @@ export async function streamReport(
 }
 
 export interface ChatToolResult {
+  booking?: import('./bookings').Booking;
+  link?: import('./bookings').LedgerLink;
   success: boolean;
   tool?: string;
   summary?: string;
@@ -144,6 +146,7 @@ export interface ChatToolResult {
 }
 
 export interface ChatStreamOptions {
+  requestId?: string;
   onDelta?: (chunk: string) => void;
   onToolResult?: (data: ChatToolResult) => void;
   onDone?: () => void;
@@ -174,6 +177,7 @@ export async function chat(
       // The backend resolves "today" / default times in the user's timezone.
       body: JSON.stringify({
         message,
+        request_id: options.requestId,
         tz_offset_minutes: -new Date().getTimezoneOffset(),
       }),
       signal,

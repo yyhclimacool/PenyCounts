@@ -2,6 +2,10 @@ import type { PaginatedResponse, Transaction } from '@/types';
 import { api } from './api';
 
 export interface TransactionListFilters {
+  ids?: string;
+  sort_by?: string;
+  social_member?: string;
+  category_name?: string;
   social_only?: boolean;
   currency?: string;
   type?: 'income' | 'expense';

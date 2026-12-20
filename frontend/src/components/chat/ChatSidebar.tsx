@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router';
+import { useDataStore } from '@/stores/dataStore';
+import { useRequest } from '@/hooks/useRequest';
+import { getLiveEntries, ledgerUrl } from '@/services/bookings';
+import { getAll } from '@/services/categories';
+import { BookingCard } from './BookingCard';
 import { Bot, Loader2, Send, Trash2, User, X } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -123,6 +129,15 @@ export function ChatSidebar() {
     clearMessages,
   } = useChatStore();
 
+  const transactionsRev = useDataStore((s) => s.transactionsRev);
+  const categoriesRev = useDataStore((s) => s.categoriesRev);
+  const showCards = isOpen && messages.some((msg) => msg.booking);
+  const ids = showCards ? messages.flatMap((msg) =>
+    msg.booking?.items.flatMap((item) => item.transaction_id && !item.undone ? [item.transaction_id] : []) ?? []
+  ).join(',') : '';
+  const live = useRequest(useCallback((signal: AbortSignal) =>
+    getLiveEntries(ids ? ids.split(',') : [], signal), [ids]), transactionsRev);
+  const categories = useRequest(useCallback(() => showCards ? getAll() : Promise.resolve([]), [showCards]), categoriesRev);
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -134,9 +149,10 @@ export function ChatSidebar() {
     }
   }, [isOpen, loadHistory]);
 
+  const tail = messages[messages.length - 1];
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+    if (isOpen) messagesEndRef.current?.scrollIntoView({ block: 'end' });
+  }, [isOpen, tail?.id, tail?.content]);
 
   const handleSend = () => {
     const text = input.trim();
@@ -147,7 +163,7 @@ export function ChatSidebar() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
     }
@@ -162,7 +178,7 @@ export function ChatSidebar() {
 
   const handleClear = () => {
     if (messages.length === 0) return;
-    if (!window.confirm('确定清空聊天记录吗？这会同时清除 AI 的对话上下文，且不可恢复。')) {
+    if (!window.confirm('确定清空聊天记录和待确认草稿吗？AI 对话上下文和卡片也会移除，已入账的交易会保留。')) {
       return;
     }
     void clearMessages();
@@ -180,7 +196,7 @@ export function ChatSidebar() {
       />
 
       {/* Panel */}
-      <aside
+      <aside inert={!isOpen}
         className={cn(
           'fixed right-0 top-0 z-50 flex h-full w-full flex-col border-l border-border bg-card shadow-2xl',
           'transition-transform duration-300 ease-in-out md:w-[400px]',
@@ -226,7 +242,7 @@ export function ChatSidebar() {
               </div>
               <p className="text-sm font-medium text-foreground">你好！我是 AI 记账助手</p>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                输入消息开始对话，我可以帮你快速记账、查询账单、分析支出趋势等
+                试试「早餐 12，打车 28」。单笔直接记，多笔先核对，查账可查看明细。
               </p>
             </div>
           )}
@@ -234,8 +250,8 @@ export function ChatSidebar() {
           {messages.map((msg) => {
             const isUser = msg.role === 'user';
             return (
+              <Fragment key={msg.id}>
               <div
-                key={msg.id}
                 className={cn('flex gap-2.5', isUser ? 'flex-row-reverse' : 'flex-row')}
               >
                 <div
@@ -266,6 +282,22 @@ export function ChatSidebar() {
                   )}
                 </div>
               </div>
+              {msg.booking && isOpen && (
+                <BookingCard key={msg.booking.version} batch={msg.booking} owner={msg.user_id}
+                  live={live.data} categories={categories.data ?? []} failed={live.failed || categories.failed} />
+              )}
+              {!!msg.ledger_links?.length && (
+                <div className="flex flex-wrap gap-2">
+                  {msg.ledger_links.map((link, i) => (
+                    <Link key={i} className="rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-muted"
+                      to={ledgerUrl(link.filters)} onClick={() => setOpen(false)}>
+                      {link.label} · {[link.filters.search, link.filters.member_name ?? link.filters.social_member,
+                        link.filters.start_date, link.filters.end_date].filter(Boolean).join(' ')} →
+                    </Link>
+                  ))}
+                </div>
+              )}
+              </Fragment>
             );
           })}
 
@@ -280,7 +312,7 @@ export function ChatSidebar() {
               value={input}
               onChange={handleInput}
               onKeyDown={handleKeyDown}
-              placeholder="输入消息…"
+              placeholder="记一笔，或查询账单…"
               disabled={isLoading}
               rows={1}
               className={cn(
@@ -294,6 +326,7 @@ export function ChatSidebar() {
               size="icon"
               className="h-10 w-10 shrink-0 rounded-xl"
               disabled={!input.trim() || isLoading}
+              aria-label="发送消息"
               onClick={handleSend}
             >
               {isLoading ? (

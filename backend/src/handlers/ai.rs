@@ -114,6 +114,7 @@ pub async fn chat(
         &state.pool,
         auth.user_id,
         auth.family_id,
+        req.request_id.unwrap_or_else(Uuid::new_v4),
         req.message,
         req.tz_offset_minutes,
     )

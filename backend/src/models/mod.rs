@@ -64,6 +64,7 @@ pub struct CategoryWithSubs {
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Transaction {
+    pub revision: i64,
     pub id: Uuid,
     pub user_id: Uuid,
     pub family_id: Uuid,
@@ -134,6 +135,10 @@ pub struct LlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ChatMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub booking: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_links: Option<serde_json::Value>,
     pub id: Uuid,
     pub user_id: Uuid,
     pub family_id: Uuid,
@@ -183,7 +188,7 @@ pub struct CreateSubcategoryRequest {
     pub icon: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateTransactionRequest {
     pub category_id: Uuid,
     pub subcategory_id: Option<Uuid>,
@@ -197,7 +202,7 @@ pub struct CreateTransactionRequest {
     pub members: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSocialGiftRequest {
     pub r#type: String,
     pub person_name: String,
@@ -228,6 +233,7 @@ pub struct LlmConfigRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
+    pub request_id: Option<Uuid>,
     pub message: String,
     /// Client UTC offset in minutes east of UTC (e.g. 480 for UTC+8), so
     /// "today" and default times follow the user rather than the server.
@@ -307,6 +313,10 @@ pub struct ImportCsvRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TransactionFilter {
+    pub ids: Option<String>,
+    pub sort_by: Option<String>,
+    pub social_member: Option<String>,
+    pub category_name: Option<String>,
     pub social_only: Option<bool>,
     pub currency: Option<String>,
     pub start_date: Option<NaiveDate>,
