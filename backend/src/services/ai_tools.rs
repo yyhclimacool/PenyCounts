@@ -87,7 +87,7 @@ pub async fn execute(ctx: &ToolContext, name: &str, raw_args: &str) -> Result<To
         "update_transaction" => update_transaction(ctx, &args).await,
         "delete_transaction" => delete_transaction(ctx, &args).await,
         "get_statistics" => get_statistics(ctx, &args).await,
-        "query_social_gifts" => query_social_gifts(ctx, &args).await,
+        "query_social_gifts" => gift_data(ctx, &args).await.map(|(output, _)| output),
         "update_social_gift" => update_social_gift(ctx, &args).await,
         "delete_social_gift" => delete_social_gift(ctx, &args).await,
         other => Err(format!("未知工具: {other}")),
@@ -321,7 +321,7 @@ fn arg_date(args: &Value, key: &str) -> Result<Option<NaiveDate>, String> {
         .ok_or_else(|| format!("{key} 日期格式应为 YYYY-MM-DD，收到「{s}」"))
 }
 
-fn arg_time(args: &Value, key: &str) -> Option<NaiveTime> {
+pub(super) fn arg_time(args: &Value, key: &str) -> Option<NaiveTime> {
     let s = arg_str(args, key)?;
     NaiveTime::parse_from_str(s, "%H:%M:%S")
         .or_else(|_| NaiveTime::parse_from_str(s, "%H:%M"))
@@ -473,7 +473,7 @@ impl CategoryTree {
         self.subcategories.iter().find(|s| s.id == id)
     }
 
-    fn path(&self, category_id: Uuid, subcategory_id: Option<Uuid>) -> String {
+    pub(super) fn path(&self, category_id: Uuid, subcategory_id: Option<Uuid>) -> String {
         let cat = self.category(category_id).map_or("未知分类", |c| c.name.as_str());
         match subcategory_id.and_then(|id| self.subcategory(id)) {
             Some(sub) => format!("{cat} > {}", sub.name),
@@ -589,7 +589,14 @@ pub async fn prepare_entry(
     ctx: &ToolContext, tree: &CategoryTree, tool: &str, raw: &str, message: &str,
 ) -> Result<booking::Item, String> {
     let args = parse_args(raw)?;
-    let args = &args;
+    prepare_item(ctx, tree, tool, &args, Some(message)).await
+}
+
+/// Chat has the original message to check for inferred merchants; MCP supplies
+/// just the validated fields and must explicitly name a merchant to use a rule.
+pub(super) async fn prepare_item(
+    ctx: &ToolContext, tree: &CategoryTree, tool: &str, args: &Value, message: Option<&str>,
+) -> Result<booking::Item, String> {
     let amount = arg_amount(args, "amount")?.ok_or("缺少金额")?;
     let date = arg_date(args, "date")?.unwrap_or_else(|| ctx.now.date_naive());
     let time = arg_time(args, "time").unwrap_or_else(|| ctx.now.time());
@@ -623,9 +630,10 @@ pub async fn prepare_entry(
     let sub_name = arg_str(args, "subcategory_name");
     let (category, sub) = tree.resolve(kind, name, sub_name)?;
     let explicit = args["explicit_category"].as_bool().unwrap_or(false)
-        || message.contains(name) || sub_name.is_some_and(|s|message.contains(s));
-    let merchant = arg_str(args, "merchant").or(note.as_deref())
-        .filter(|m| m.chars().count() <= 100 && message.to_lowercase().contains(&m.to_lowercase()))
+        || message.is_some_and(|text| text.contains(name) || sub_name.is_some_and(|s| text.contains(s)));
+    let merchant = arg_str(args, "merchant").or(message.and(note.as_deref()))
+        .filter(|m| m.chars().count() <= 100
+            && message.is_none_or(|text| text.to_lowercase().contains(&m.to_lowercase())))
         .map(String::from);
     let mut item = booking::Item::new(CreateTransactionRequest {
         category_id: category.id, subcategory_id: sub.map(|s| s.id), r#type: kind.into(),
@@ -669,7 +677,18 @@ async fn member_names(pool: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, Strin
     Ok(rows.into_iter().filter_map(|(id, names)| names.map(|n| (id, n))).collect())
 }
 
-async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
+struct TransactionPage {
+    start: NaiveDate,
+    end: NaiveDate,
+    filters: Value,
+    sort_label: &'static str,
+    tree: CategoryTree,
+    totals: Vec<(String, i64, Decimal, Decimal)>,
+    rows: Vec<Transaction>,
+    members: HashMap<Uuid, String>,
+}
+
+async fn transaction_page(ctx: &ToolContext, args: &Value, offset: i64) -> Result<TransactionPage, String> {
     let start = arg_date(args, "start_date")?.ok_or("缺少起始日期 start_date")?;
     let end = arg_date(args, "end_date")?.ok_or("缺少结束日期 end_date")?;
     let (start, end) = if start <= end { (start, end) } else { (end, start) };
@@ -717,6 +736,59 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     .fetch_all(&ctx.pool)
     .await
     .map_err(db_err)?;
+    let rows = sqlx::query_as::<_, Transaction>(&format!(
+        "SELECT t.* FROM transactions t WHERE {TXN_FILTER} {order_clause} LIMIT $9 OFFSET $10"
+    ))
+    .bind(ctx.family_id)
+    .bind(start)
+    .bind(end)
+    .bind(category_id)
+    .bind(subcategory_id)
+    .bind(type_filter)
+    .bind(member)
+    .bind(keyword)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&ctx.pool)
+    .await
+    .map_err(db_err)?;
+
+    let ids: Vec<Uuid> = rows.iter().map(|t| t.id).collect();
+    let members = member_names(&ctx.pool, &ids).await?;
+    let filters = json!({
+        "start_date":start, "end_date":end, "category_id":category_id,
+        "subcategory_id":subcategory_id, "type":type_filter, "member_name":member,
+        "search":keyword, "sort_by":sort_by,
+    });
+    let sort_label = if sort_by == "amount_desc" { "按金额从大到小" } else { "按日期倒序" };
+    Ok(TransactionPage { start, end, filters, sort_label, tree, totals, rows, members })
+}
+
+/// MCP returns machine-readable amounts and paging without parsing the chat presentation.
+pub(super) async fn transaction_data(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let offset = arg_i64(args, "offset").unwrap_or(0);
+    let page = transaction_page(ctx, args, offset).await?;
+    let total: i64 = page.totals.iter().map(|r| r.1).sum();
+    let next = offset + page.rows.len() as i64;
+    let totals: Vec<_> = page.totals.iter().map(|(currency, count, income, expense)| json!({
+        "currency": currency, "count": count, "income": money(*income),
+        "expense": money(*expense), "net": money(*income - *expense),
+    })).collect();
+    let items: Vec<_> = page.rows.iter().map(|t| json!({
+        "id": t.id, "revision": t.revision, "date": t.date, "time": t.time, "type": t.r#type,
+        "amount": money(t.amount), "currency": t.currency,
+        "category": page.tree.path(t.category_id, t.subcategory_id),
+        "members": page.members.get(&t.id), "note": t.note, "location": t.location,
+    })).collect();
+    Ok(json!({
+        "start_date": page.start, "end_date": page.end, "total": total, "totals": totals,
+        "items": items, "offset": offset, "next_offset": (next < total && next > offset).then_some(next),
+    }))
+}
+
+async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
+    let TransactionPage { start, end, filters, sort_label, tree, totals, rows, members } =
+        transaction_page(ctx, args, 0).await?;
     let total_count: i64 = totals.iter().map(|r| r.1).sum();
     let summary = totals
         .iter()
@@ -730,25 +802,6 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         })
         .collect::<Vec<_>>()
         .join("\n");
-
-    let rows = sqlx::query_as::<_, Transaction>(&format!(
-        "SELECT t.* FROM transactions t WHERE {TXN_FILTER} {order_clause} LIMIT $9"
-    ))
-    .bind(ctx.family_id)
-    .bind(start)
-    .bind(end)
-    .bind(category_id)
-    .bind(subcategory_id)
-    .bind(type_filter)
-    .bind(member)
-    .bind(keyword)
-    .bind(limit)
-    .fetch_all(&ctx.pool)
-    .await
-    .map_err(db_err)?;
-
-    let ids: Vec<Uuid> = rows.iter().map(|t| t.id).collect();
-    let members = member_names(&ctx.pool, &ids).await?;
 
     let lines: Vec<String> = rows
         .iter()
@@ -773,7 +826,6 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         })
         .collect();
 
-    let sort_label = if sort_by == "amount_desc" { "按金额从大到小" } else { "按日期倒序" };
     let truncated = if total_count > rows.len() as i64 {
         format!(
             "\n\n（该范围共 {} 条，以上仅{}返回前 {} 条。完整统计请用 get_statistics，或缩小范围。）",
@@ -789,27 +841,15 @@ async fn query_transactions(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         "查询结果（{start} 至 {end}，{sort_label}）:\n该范围共 {total_count} 条，本次返回 {} 条\n{summary}\n\n明细:\n{}{truncated}",
         rows.len(),
         if lines.is_empty() { "无记录".to_string() } else { lines.join("\n") },
-    )).with_link(&format!("查看明细 · {total_count} 笔"), json!({
-        "start_date":start, "end_date":end, "category_id":category_id,
-        "subcategory_id":subcategory_id, "type":type_filter, "member_name":member,
-        "search":keyword, "sort_by":sort_by,
-    })))
+    )).with_link(&format!("查看明细 · {total_count} 笔"), filters))
 }
 
-async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
-    let txn_id = arg_uuid(args, "transaction_id")?;
-    let existing = transaction::get_transaction(&ctx.pool, ctx.family_id, txn_id)
-        .await
-        .map_err(|_| format!("找不到账单 {txn_id}，请先用 query_transactions 查询"))?;
-    let current_members: Vec<String> =
-        transaction::get_transaction_members(&ctx.pool, ctx.family_id, txn_id)
-            .await
-            .map_err(db_err)?
-            .into_iter()
-            .map(|m| m.member_name)
-            .collect();
-    let tree = CategoryTree::load(&ctx.pool, ctx.family_id).await.map_err(db_err)?;
-
+pub(super) fn transaction_patch(
+    tree: &CategoryTree,
+    existing: &Transaction,
+    current_members: &[String],
+    args: &Value,
+) -> Result<CreateTransactionRequest, String> {
     let new_type = match arg_str(args, "type") {
         Some(t) => txn_type(t)?.to_string(),
         None => existing.r#type.clone(),
@@ -830,6 +870,9 @@ async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
                 .ok_or("原分类已不存在，请指定 category_name")?,
         };
         let (cat, sub) = tree.resolve(&new_type, &cat_name, sub_arg)?;
+        if sub_arg.is_some() && sub.is_none() {
+            return Err("子分类不存在或不明确，请先核对分类树".into());
+        }
         let sub_id = match sub {
             Some(s) => Some(s.id),
             // Keep the old subcategory only while it still belongs to the category.
@@ -848,58 +891,80 @@ async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         _ => existing.note.clone(),
     };
-    let members = arg_list(args, "members").unwrap_or_else(|| current_members.clone());
-
-    transaction::update_transaction(
-        &ctx.pool,
-        ctx.user_id,
-        ctx.family_id,
-        txn_id,
-        CreateTransactionRequest {
-            category_id,
-            subcategory_id,
-            r#type: new_type.clone(),
-            amount,
-            currency: existing.currency.clone(),
-            date,
-            time,
-            location: existing.location.clone(),
-            note: note.clone(),
-            members: Some(members.clone()),
+    let members = arg_list(args, "members").unwrap_or_else(|| current_members.to_vec());
+    Ok(CreateTransactionRequest {
+        category_id,
+        subcategory_id: if args["subcategory_name"] == "" { None } else { subcategory_id },
+        r#type: new_type,
+        amount,
+        currency: arg_str(args, "currency").map_or_else(|| existing.currency.clone(), str::to_uppercase),
+        date,
+        time,
+        location: if args.get("location").is_some() {
+            arg_str(args, "location").map(String::from)
+        } else {
+            existing.location.clone()
         },
-    )
-    .await
-    .map_err(|e| format!("更新交易失败: {e}"))?;
+        note,
+        members: Some(members),
+    })
+}
 
+async fn update_transaction(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
+    let txn_id = arg_uuid(args, "transaction_id")?;
+    let existing = transaction::get_transaction(&ctx.pool, ctx.family_id, txn_id)
+        .await
+        .map_err(|_| format!("找不到账单 {txn_id}，请先用 query_transactions 查询"))?;
+    let current_members: Vec<String> =
+        transaction::get_transaction_members(&ctx.pool, ctx.family_id, txn_id)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|m| m.member_name)
+            .collect();
+    let tree = CategoryTree::load(&ctx.pool, ctx.family_id).await.map_err(db_err)?;
+    let req = transaction_patch(&tree, &existing, &current_members, args)?;
     let mut changes = Vec::new();
-    if type_changed {
-        changes.push(format!("类型 {} → {}", type_label(&existing.r#type), type_label(&new_type)));
+    if req.r#type != existing.r#type {
+        changes.push(format!("类型 {} → {}", type_label(&existing.r#type), type_label(&req.r#type)));
     }
-    if amount != existing.amount {
-        changes.push(format!("金额 {} → {}", money(existing.amount), money(amount)));
+    if req.amount != existing.amount {
+        changes.push(format!("金额 {} → {}", money(existing.amount), money(req.amount)));
     }
-    if category_id != existing.category_id || subcategory_id != existing.subcategory_id {
+    if req.category_id != existing.category_id || req.subcategory_id != existing.subcategory_id {
         changes.push(format!(
             "分类 {} → {}",
             tree.path(existing.category_id, existing.subcategory_id),
-            tree.path(category_id, subcategory_id)
+            tree.path(req.category_id, req.subcategory_id)
         ));
     }
-    if date != existing.date {
-        changes.push(format!("日期 {} → {}", existing.date, date));
+    if req.date != existing.date {
+        changes.push(format!("日期 {} → {}", existing.date, req.date));
     }
-    if time != existing.time {
-        changes.push(format!("时间 → {}", time.format("%H:%M")));
+    if req.time != existing.time {
+        changes.push(format!("时间 → {}", req.time.format("%H:%M")));
     }
-    if note != existing.note {
-        changes.push(format!("备注 → {}", note.as_deref().unwrap_or("（清空）")));
+    if req.note != existing.note {
+        changes.push(format!("备注 → {}", req.note.as_deref().unwrap_or("（清空）")));
     }
+    let members = req.members.as_deref().unwrap_or_default();
     if members != current_members {
         changes.push(format!(
             "人员 → {}",
             if members.is_empty() { "（清空）".to_string() } else { members.join("、") }
         ));
     }
+
+    transaction::update_transaction(
+        &ctx.pool,
+        ctx.user_id,
+        ctx.family_id,
+        txn_id,
+        req,
+    )
+    .await
+    .map_err(|e| format!("更新交易失败: {e}"))?;
+
     let desc = if changes.is_empty() { "无变化".to_string() } else { changes.join("；") };
     Ok(ToolOutput::with_id(format!("\n\n✅ 已更新交易记录：{desc}"), txn_id))
 }
@@ -1118,40 +1183,37 @@ fn gift_not_found(id: Uuid) -> String {
     format!("找不到人情记录 {id}，请先用 query_social_gifts 查询获取 ID")
 }
 
+pub(super) fn gift_patch(gift: &SocialGift, args: &Value) -> Result<CreateSocialGiftRequest, String> {
+    let (occasion, extra) = match arg_str(args, "occasion") {
+        Some(o) => social_gift::normalize_occasion(Some(o)),
+        None => (gift.occasion.clone(), None),
+    };
+    let note = if args.get("note").is_some() { arg_str(args, "note") } else { gift.note.as_deref() };
+    Ok(CreateSocialGiftRequest {
+        r#type: gift_type_arg(args)?.map_or_else(|| gift.r#type.clone(), String::from),
+        person_name: arg_str(args, "person_name").map_or_else(|| gift.person_name.clone(), String::from),
+        relation: if args.get("relation").is_some() {
+            arg_str(args, "relation").map(social_gift::normalize_relation)
+        } else {
+            gift.relation.clone()
+        },
+        occasion,
+        amount: arg_amount(args, "amount")?.unwrap_or(gift.amount),
+        currency: arg_str(args, "currency").map_or_else(|| gift.currency.clone(), str::to_uppercase),
+        date: arg_date(args, "date")?.unwrap_or(gift.date),
+        note: join_note(extra.as_deref(), note),
+        kind: kind_arg(args),
+    })
+}
+
 async fn update_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
     let id = arg_uuid(args, "record_id")?;
-    let kind = kind_arg(args);
-    let new_note = match args.get("note") {
-        Some(Value::String(s)) => Some(Some(s.trim().to_string()).filter(|s| !s.is_empty())),
-        _ => None,
-    };
-
     if let Some(gift) = find_gift(ctx, id).await? {
-        let (occasion, extra) = match arg_str(args, "occasion") {
-            Some(o) => social_gift::normalize_occasion(Some(o)),
-            None => (gift.occasion.clone(), None),
-        };
-        let note = join_note(
-            extra.as_deref(),
-            new_note.clone().unwrap_or_else(|| gift.note.clone()).as_deref(),
-        );
         let updated = social_gift::update_social_gift(
             &ctx.pool,
             ctx.family_id,
             gift.id,
-            CreateSocialGiftRequest {
-                r#type: gift_type_arg(args)?.map_or_else(|| gift.r#type.clone(), String::from),
-                person_name: arg_str(args, "person_name").map_or_else(|| gift.person_name.clone(), String::from),
-                relation: arg_str(args, "relation")
-                    .map(social_gift::normalize_relation)
-                    .or_else(|| gift.relation.clone()),
-                occasion,
-                amount: arg_amount(args, "amount")?.unwrap_or(gift.amount),
-                currency: gift.currency.clone(),
-                date: arg_date(args, "date")?.unwrap_or(gift.date),
-                note,
-                kind: kind.clone(),
-            },
+            gift_patch(&gift, args)?,
         )
         .await
         .map_err(|e| format!("更新人情记录失败: {e}"))?;
@@ -1162,6 +1224,11 @@ async fn update_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     }
 
     // A 人情 ledger entry with no 人情簿 record (e.g. imported from CSV).
+    let kind = kind_arg(args);
+    let new_note = match args.get("note") {
+        Some(Value::String(s)) => Some(Some(s.trim().to_string()).filter(|s| !s.is_empty())),
+        _ => None,
+    };
     let txn = find_gift_ledger_entry(ctx, id).await?.ok_or_else(|| gift_not_found(id))?;
     let old_type = if txn.r#type == "income" { "receive" } else { "give" };
     let new_type = gift_type_arg(args)?.unwrap_or(old_type);
@@ -1268,6 +1335,7 @@ async fn delete_social_gift(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
 #[derive(sqlx::FromRow)]
 struct GiftLedgerRow {
     id: Uuid,
+    revision: i64,
     date: NaiveDate,
     r#type: String,
     amount: Decimal,
@@ -1280,8 +1348,12 @@ struct GiftLedgerRow {
     occasion: Option<String>,
 }
 
-struct GiftEntry {
+#[derive(serde::Serialize)]
+pub(super) struct GiftEntry {
+    #[serde(rename = "record_id")]
     id: Uuid,
+    revision: i64,
+    transaction_id: Option<Uuid>,
     date: NaiveDate,
     give: bool,
     amount: Decimal,
@@ -1293,7 +1365,7 @@ struct GiftEntry {
 /// Unified 人情 view: every transaction in a 人情 category (the source of the
 /// 人情 statistics, including CSV imports) plus 人情簿 records that have no
 /// ledger entry. Linked records appear once, under their transaction id.
-async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutput, String> {
+pub(super) async fn gift_data(ctx: &ToolContext, args: &Value) -> Result<(ToolOutput, Vec<GiftEntry>), String> {
     let (start, end) = match (arg_date(args, "start_date")?, arg_date(args, "end_date")?) {
         (Some(s), Some(e)) if s > e => (Some(e), Some(s)),
         range => range,
@@ -1302,7 +1374,7 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     let person = arg_str(args, "person_name");
 
     let ledger: Vec<GiftLedgerRow> = sqlx::query_as(
-        "SELECT t.id, t.date, t.type, t.amount, t.currency, t.note,
+        "SELECT t.id, t.revision, t.date, t.type, t.amount, t.currency, t.note,
                 s.name AS subcategory_name,
                 COALESCE(string_agg(tm.member_name, '、' ORDER BY tm.member_name), '') AS members,
                 COALESCE(SUM(tm.share_amount) FILTER (WHERE tm.member_name ILIKE '%' || $5 || '%'), 0) AS person_share,
@@ -1311,7 +1383,7 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
          JOIN categories c ON c.id = t.category_id
          LEFT JOIN subcategories s ON s.id = t.subcategory_id
          LEFT JOIN transaction_members tm ON tm.transaction_id = t.id
-         LEFT JOIN social_gifts g ON g.transaction_id = t.id
+         LEFT JOIN social_gifts g ON g.transaction_id = t.id AND g.family_id = t.family_id
          WHERE t.family_id = $1
            AND c.name LIKE '%人情%'
            AND ($2::date IS NULL OR t.date >= $2)
@@ -1372,6 +1444,8 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         }
         entries.push(GiftEntry {
             id: row.id,
+            revision: row.revision,
+            transaction_id: Some(row.id),
             date: row.date,
             give: row.r#type == "expense",
             // With a person filter, count only that person's share of split entries.
@@ -1392,6 +1466,8 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         detail.push("仅人情簿，未记账".to_string());
         entries.push(GiftEntry {
             id: g.id,
+            revision: g.revision,
+            transaction_id: None,
             date: g.date,
             give: g.r#type == "give",
             amount: g.amount,
@@ -1450,14 +1526,15 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
         }
     }
 
-    out.push_str("\n\n明细（[ID] 用于 update_social_gift / delete_social_gift）:");
+    out.push_str("\n\n明细（[ID] 为记录编号）:");
     if entries.is_empty() {
         out.push_str("\n无记录");
     }
     for e in &entries {
         out.push_str(&format!(
-            "\n[{}] {} {}{} {} {}{}",
+            "\n[{}] revision={} {} {}{} {} {}{}",
             e.id,
+            e.revision,
             e.date,
             if e.give { "送出→" } else { "收到←" },
             e.who,
@@ -1469,10 +1546,11 @@ async fn query_social_gifts(ctx: &ToolContext, args: &Value) -> Result<ToolOutpu
     if truncated {
         out.push_str(&format!("\n\n（记录较多，仅返回最近 {QUERY_ROW_CAP} 条，可缩小时间范围或按人查询）"));
     }
-    Ok(ToolOutput::new(out).with_link("查看关联人情账单", json!({
+    let output = ToolOutput::new(out).with_link("查看关联人情账单", json!({
         "start_date":start,"end_date":end, "social_only":true,
         "social_member":person, "type":gift_type.map(social_gift::ledger_type),
-    })))
+    }));
+    Ok((output, entries))
 }
 
 /// Given/received per counterpart, using member shares for split entries.

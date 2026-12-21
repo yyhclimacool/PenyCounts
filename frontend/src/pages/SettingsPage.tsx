@@ -55,6 +55,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { MerchantRules } from '@/components/chat/MerchantRules';
+import { McpAccess } from '@/components/settings/McpAccess';
 import { useAuthStore } from '@/stores/authStore';
 import { useDataStore } from '@/stores/dataStore';
 import * as aiService from '@/services/ai';
@@ -1241,6 +1242,13 @@ export default function SettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      {user?.default_family_id && (
+        <McpAccess
+          key={`${user.id}:${user.default_family_id}`}
+          familyName={families.find((family) => family.id === user.default_family_id)?.name ?? user.default_family_id}
+        />
+      )}
 
       {/* Members Management */}
       <Card>

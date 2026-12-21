@@ -453,8 +453,8 @@ pub async fn clear_all_transactions(
     Ok(result.rows_affected())
 }
 
-pub async fn delete_transaction(
-    pool: &PgPool,
+pub async fn delete_transaction<'e>(
+    exec: impl sqlx::PgExecutor<'e>,
     family_id: Uuid,
     txn_id: Uuid,
 ) -> Result<(), AppError> {
@@ -462,7 +462,7 @@ pub async fn delete_transaction(
         sqlx::query("DELETE FROM transactions WHERE id = $1 AND family_id = $2")
             .bind(txn_id)
             .bind(family_id)
-            .execute(pool)
+            .execute(exec)
             .await?;
 
     if result.rows_affected() == 0 {

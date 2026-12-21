@@ -35,6 +35,15 @@ export interface AuthResponse {
   user: User;
 }
 
+export interface McpTokenInfo {
+  id: string;
+  name: string;
+  can_create: boolean;
+  can_manage: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface Category {
   id: string;
   user_id: string | null;

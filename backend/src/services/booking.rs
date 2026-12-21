@@ -111,7 +111,7 @@ fn stale() -> AppError {
 
 // Serialize check-and-insert across family members, even when no matching
 // transaction exists yet. Never hold a lock while waiting for a model.
-async fn lock_family(conn: &mut PgConnection, family: Uuid) -> Result<(), AppError> {
+pub(super) async fn lock_family(conn: &mut PgConnection, family: Uuid) -> Result<(), AppError> {
     sqlx::query("SELECT id FROM families WHERE id=$1 FOR NO KEY UPDATE")
         .bind(family)
         .fetch_one(conn)
@@ -145,9 +145,13 @@ pub async fn duplicate(
     .await?)
 }
 
-async fn check(conn: &mut PgConnection, family: Uuid, batch: &mut Booking) -> Result<(), AppError> {
-    for index in 0..batch.items.len() {
-        let (previous, rest) = batch.items.split_at_mut(index);
+pub(super) async fn check(
+    conn: &mut PgConnection,
+    family: Uuid,
+    items: &mut [Item],
+) -> Result<(), AppError> {
+    for index in 0..items.len() {
+        let (previous, rest) = items.split_at_mut(index);
         let item = &mut rest[0];
         let row = &item.entry;
         transaction::validate_transaction(conn, family, row).await?;
@@ -177,20 +181,28 @@ async fn check(conn: &mut PgConnection, family: Uuid, batch: &mut Booking) -> Re
     Ok(())
 }
 
+pub(super) async fn post_item(
+    conn: &mut PgConnection,
+    auth: &AuthUser,
+    item: &mut Item,
+) -> Result<(), AppError> {
+    let txn = transaction::insert_transaction(conn, auth.user_id, auth.family_id, &item.entry)
+        .await?;
+    if let Some(gift) = &item.gift {
+        social_gift::validate(gift)?;
+        social_gift::insert_gift(conn, auth.user_id, auth.family_id, gift, Some(txn.id)).await?;
+    }
+    item.posted(txn);
+    Ok(())
+}
+
 async fn post(
     conn: &mut PgConnection,
     auth: &AuthUser,
     batch: &mut Booking,
 ) -> Result<(), AppError> {
     for item in &mut batch.items {
-        let txn = transaction::insert_transaction(conn, auth.user_id, auth.family_id, &item.entry)
-            .await?;
-        if let Some(gift) = &item.gift {
-            social_gift::validate(gift)?;
-            social_gift::insert_gift(conn, auth.user_id, auth.family_id, gift, Some(txn.id))
-                .await?;
-        }
-        item.posted(txn);
+        post_item(conn, auth, item).await?;
     }
     batch.state = State::Recorded;
     Ok(())
@@ -234,7 +246,7 @@ pub async fn start(
         state: State::Pending,
         items,
     };
-    check(&mut conn, auth.family_id, &mut batch).await?;
+    check(&mut conn, auth.family_id, &mut batch.items).await?;
     if batch.items.len() == 1 && batch.items[0].duplicate.is_none() {
         post(&mut conn, auth, &mut batch).await?;
     }
@@ -288,7 +300,7 @@ pub async fn change(
                 .iter()
                 .map(|i| i.duplicate.as_ref().map(|d| (d.id, d.revision)))
                 .collect();
-            check(&mut conn, auth.family_id, &mut batch).await?;
+            check(&mut conn, auth.family_id, &mut batch.items).await?;
             let mut needs_review = false;
             for (index, item) in batch.items.iter().enumerate() {
                 let candidate = item.duplicate.as_ref().map(|d| (d.id, d.revision));
@@ -313,7 +325,7 @@ pub async fn change(
             if batch.items.is_empty() {
                 batch.state = State::Cancelled;
             } else {
-                check(&mut conn, auth.family_id, &mut batch).await?;
+                check(&mut conn, auth.family_id, &mut batch.items).await?;
             }
         }
         Action::Edit { index, entry } if pending || recorded => {
@@ -341,7 +353,7 @@ pub async fn change(
             }
             item.entry = entry;
             if pending {
-                check(&mut conn, auth.family_id, &mut batch).await?;
+                check(&mut conn, auth.family_id, &mut batch.items).await?;
             } else {
                 let txn_id = lock_original(&mut conn, auth, item).await?;
                 let result = transaction::update_linked(

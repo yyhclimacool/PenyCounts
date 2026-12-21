@@ -29,3 +29,6 @@ tokio-stream = "0.1"
 async-stream = "0.3"
 csv = "1"
 base64 = "0.22"
+rmcp = { version = "3.16", default-features = false, features = ["transport-streamable-http-server"] }
+jsonschema = { version = "0.66", default-features = false }
+sha2 = "0.10"

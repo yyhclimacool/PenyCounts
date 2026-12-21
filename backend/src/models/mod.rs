@@ -106,6 +106,8 @@ pub struct Member {
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct SocialGift {
     pub id: Uuid,
+    #[serde(skip)]
+    pub revision: i64,
     pub user_id: Uuid,
     pub family_id: Uuid,
     pub r#type: String,
@@ -154,6 +156,32 @@ pub struct ChatMessage {
 }
 
 // ── Request DTOs ─────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMcpToken {
+    pub name: String,
+    #[serde(default)]
+    pub can_create: bool,
+    #[serde(default)]
+    pub can_manage: bool,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct McpTokenInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub can_create: bool,
+    pub can_manage: bool,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+pub struct IssuedMcpToken {
+    pub info: McpTokenInfo,
+    pub token: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterRequest {

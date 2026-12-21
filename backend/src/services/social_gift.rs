@@ -352,7 +352,6 @@ pub async fn update_social_gift(
     gift_id: Uuid,
     req: CreateSocialGiftRequest,
 ) -> Result<SocialGift, AppError> {
-    validate(&req)?;
     let mut tx = pool.begin().await?;
 
     lock_ledger(&mut tx, family_id, gift_id).await?;
@@ -365,9 +364,22 @@ pub async fn update_social_gift(
     .await?
     .ok_or_else(|| AppError::NotFound("Social gift not found".to_string()))?;
 
+    let gift = update_locked(&mut tx, &old, &req, None).await?;
+    tx.commit().await?;
+    Ok(gift)
+}
+
+/// Callers lock the linked transaction first, then the gift, in the same transaction.
+pub(super) async fn update_locked(
+    conn: &mut PgConnection,
+    old: &SocialGift,
+    req: &CreateSocialGiftRequest,
+    time: Option<NaiveTime>,
+) -> Result<SocialGift, AppError> {
+    validate(req)?;
     let gift = sqlx::query_as::<_, SocialGift>(
         "UPDATE social_gifts
-         SET type = $1, person_name = $2, relation = $3, occasion = $4,
+         SET revision = revision + 1, type = $1, person_name = $2, relation = $3, occasion = $4,
              amount = $5, currency = $6, date = $7, note = $8
          WHERE id = $9 AND family_id = $10
          RETURNING *",
@@ -380,16 +392,15 @@ pub async fn update_social_gift(
     .bind(&req.currency)
     .bind(req.date)
     .bind(&req.note)
-    .bind(gift_id)
-    .bind(family_id)
-    .fetch_one(&mut *tx)
+    .bind(old.id)
+    .bind(old.family_id)
+    .fetch_one(&mut *conn)
     .await?;
 
     if let Some(txn_id) = gift.transaction_id {
-        sync_ledger(&mut tx, family_id, txn_id, &old, &gift, req.kind.as_deref()).await?;
+        sync_ledger(conn, old.family_id, txn_id, old, &gift, req.kind.as_deref(), time).await?;
     }
 
-    tx.commit().await?;
     Ok(gift)
 }
 
@@ -400,6 +411,7 @@ async fn sync_ledger(
     old: &SocialGift,
     new: &SocialGift,
     kind: Option<&str>,
+    time: Option<NaiveTime>,
 ) -> Result<(), AppError> {
     let Some(existing) = sqlx::query_as::<_, Transaction>(
         "SELECT * FROM transactions WHERE id = $1 AND family_id = $2",
@@ -461,7 +473,7 @@ async fn sync_ledger(
             amount: new.amount,
             currency: new.currency.clone(),
             date: new.date,
-            time: existing.time,
+            time: time.unwrap_or(existing.time),
             location: existing.location.clone(),
             note,
             members: Some(members),

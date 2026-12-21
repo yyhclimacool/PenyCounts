@@ -5,12 +5,16 @@ pub mod budget;
 pub mod categories;
 pub mod family;
 pub mod insights;
+mod mcp;
 pub mod streak;
 pub mod members;
 pub mod settings;
 pub mod social_gifts;
 pub mod stats;
 pub mod transactions;
+
+#[cfg(test)]
+mod mcp_tests;
 
 use std::sync::Arc;
 
@@ -57,6 +61,11 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
         .route("/api/auth/login", axum::routing::post(auth::login))
         .route("/api/auth/me", axum::routing::get(auth::me))
         .route("/api/auth/profile", axum::routing::put(auth::update_profile))
+        .route(
+            "/api/mcp/tokens",
+            axum::routing::get(mcp::list).post(mcp::issue),
+        )
+        .route("/api/mcp/tokens/{id}", axum::routing::delete(mcp::revoke))
         // Categories
         .route(
             "/api/categories",
@@ -281,6 +290,7 @@ pub fn create_router(pool: PgPool, config: Arc<AppConfig>) -> Router {
     Router::new()
         .merge(api_routes)
         .merge(sse_routes)
+        .merge(mcp::router(&state))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|_req: &axum::http::Request<_>| {
