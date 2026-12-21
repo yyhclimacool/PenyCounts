@@ -58,8 +58,10 @@ export async function list(
   return data;
 }
 
-export async function create(payload: CreateTransactionPayload): Promise<Transaction> {
-  const { data } = await api.post<Transaction>('/transactions', payload);
+export async function create(payload: CreateTransactionPayload, accepted?: { id: string; revision: number }): Promise<Transaction> {
+  const { data } = await api.post<Transaction>('/transactions', payload, {
+    params: { check_duplicate: true, accepted_id: accepted?.id, accepted_revision: accepted?.revision },
+  });
   return data;
 }
 

@@ -100,3 +100,42 @@ test('category, subcategory and member edits use the API routes with family cont
     ['put', '/members/m', { name: 'Alice' }],
   ]);
 });
+
+test('chat groups drafts by request and updates only the latest version of their card', async (t) => {
+  const { useDataStore } = await vite.ssrLoadModule('/src/stores/dataStore.ts');
+  const revision = useDataStore.getState().transactionsRev;
+  let id;
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    id = JSON.parse(init.body).request_id;
+    assert.ok(id);
+    const booking = { id, version: 1, state: 'pending', items: [] };
+    return new Response('event: tool_result\ndata: ' + JSON.stringify({ success: true, booking }) + '\n\ndata: [DONE]\n\n');
+  });
+  await useChatStore.getState().sendMessage('早餐和打车');
+  const card = () => useChatStore.getState().messages.find((m) => m.id === id).booking;
+  assert.equal(card().state, 'pending');
+  assert.equal(useDataStore.getState().transactionsRev, revision);
+  const original = card();
+  useChatStore.getState().applyBooking({ ...original, version: 2, state: 'recorded' }, true);
+  useChatStore.getState().applyBooking(original, false);
+  assert.equal(card().state, 'recorded');
+  assert.equal(useDataStore.getState().transactionsRev, revision + 1);
+  assert.equal(useChatStore.getState().messages.length, 1);
+});
+
+test('query links keep filters after streaming and correctly encode search terms', async (t) => {
+  const { ledgerUrl } = await vite.ssrLoadModule('/src/services/bookings.ts');
+  const link = { label: '明细', filters: {
+    search: 'A & B+咖啡', sort_by: 'amount_desc', member_name: '王五', category_id: null,
+  } };
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    'event: tool_result\ndata: ' + JSON.stringify({ success: true, link }) + '\n\ndata: 找到了两笔\n\ndata: [DONE]\n\n'));
+  await useChatStore.getState().sendMessage('找账单');
+  const [question, answer] = useChatStore.getState().messages;
+  assert.equal(answer.content, '找到了两笔');
+  const url = new URL(ledgerUrl(question.ledger_links[0].filters), 'http://localhost');
+  assert.equal(url.pathname, '/transactions');
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    from: 'ai', search: 'A & B+咖啡', sort_by: 'amount_desc', member_name: '王五',
+  });
+});

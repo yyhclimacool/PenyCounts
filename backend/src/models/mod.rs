@@ -732,6 +732,11 @@ pub struct OcrAvailability {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct OcrResult {
+    // These IDs can only come from a saved family rule, never from model output.
+    #[serde(skip_deserializing,skip_serializing_if = "Option::is_none")]
+    pub rule_category_id: Option<Uuid>,
+    #[serde(skip_deserializing,skip_serializing_if = "Option::is_none")]
+    pub rule_subcategory_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<String>,
     /// "income" | "expense"

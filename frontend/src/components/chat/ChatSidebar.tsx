@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { useDataStore } from '@/stores/dataStore';
 import { useRequest } from '@/hooks/useRequest';
-import { getLiveEntries, ledgerUrl } from '@/services/bookings';
+import { getLiveEntries, ledgerUrl, listRules } from '@/services/bookings';
 import { getAll } from '@/services/categories';
 import { BookingCard } from './BookingCard';
 import { Bot, Loader2, Send, Trash2, User, X } from 'lucide-react';
@@ -131,7 +131,10 @@ export function ChatSidebar() {
 
   const transactionsRev = useDataStore((s) => s.transactionsRev);
   const categoriesRev = useDataStore((s) => s.categoriesRev);
+  const rulesRev = useDataStore((s) => s.rulesRev);
   const showCards = isOpen && messages.some((msg) => msg.booking);
+  const rules = useRequest(useCallback((signal: AbortSignal) =>
+    showCards ? listRules(signal) : Promise.resolve([]), [showCards]), rulesRev);
   const ids = showCards ? messages.flatMap((msg) =>
     msg.booking?.items.flatMap((item) => item.transaction_id && !item.undone ? [item.transaction_id] : []) ?? []
   ).join(',') : '';
@@ -284,15 +287,15 @@ export function ChatSidebar() {
               </div>
               {msg.booking && isOpen && (
                 <BookingCard key={msg.booking.version} batch={msg.booking} owner={msg.user_id}
-                  live={live.data} categories={categories.data ?? []} failed={live.failed || categories.failed} />
+                  live={live.data} rules={rules.data} categories={categories.data ?? []} failed={live.failed || categories.failed} />
               )}
               {!!msg.ledger_links?.length && (
                 <div className="flex flex-wrap gap-2">
                   {msg.ledger_links.map((link, i) => (
                     <Link key={i} className="rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-muted"
                       to={ledgerUrl(link.filters)} onClick={() => setOpen(false)}>
-                      {link.label} · {[link.filters.search, link.filters.member_name ?? link.filters.social_member,
-                        link.filters.start_date, link.filters.end_date].filter(Boolean).join(' ')} →
+                      {[link.label, link.filters.search, link.filters.member_name ?? link.filters.social_member,
+                        link.filters.start_date, link.filters.end_date].filter(Boolean).join(' · ')} →
                     </Link>
                   ))}
                 </div>

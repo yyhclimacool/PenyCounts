@@ -49,7 +49,7 @@ import { useDataStore } from '@/stores/dataStore';
 import type { Transaction, Category, Member } from '@/types';
 import { formatCurrency } from '@/utils/format';
 import { cn } from '@/utils/cn';
-import { findDuplicate } from '@/services/bookings';
+import type { Candidate } from '@/services/bookings';
 import { useRequest } from '@/hooks/useRequest';
 import { useToast } from '@/hooks/useToast';
 import { DatePicker } from '@/components/ui/date-picker';
@@ -219,6 +219,8 @@ function TransactionList({ query }: { query: string }) {
   }, [transactions, categories]);
 
   const grouped = useMemo(() => {
+    // Grouping an amount-ranked page by month would reorder its results.
+    if (aiFilters?.sort_by === 'amount_desc') return [['', enrichedTransactions] as [string, Transaction[]]];
     const map = new Map<string, Transaction[]>();
     for (const tx of enrichedTransactions) {
       const monthKey = tx.date.slice(0, 7);
@@ -227,7 +229,7 @@ function TransactionList({ query }: { query: string }) {
       map.set(monthKey, arr);
     }
     return Array.from(map.entries()).sort(([a], [b]) => b.localeCompare(a));
-  }, [enrichedTransactions]);
+  }, [aiFilters, enrichedTransactions]);
 
   const totalPages = Math.ceil(total / perPage);
 
@@ -333,14 +335,20 @@ function TransactionList({ query }: { query: string }) {
         await transactionsService.update(editingTx.id, payload);
         addToast({ title: '交易已更新' });
       } else {
-        const existing = await findDuplicate(payload);
-        if (existing && !window.confirm([
-          '可能重复，已有一笔相似交易',
-          [existing.date, existing.time.slice(0, 5), existing.author].join(' · '),
-          [existing.note, formatCurrency(existing.amount, existing.currency)].filter(Boolean).join(' · '),
-          '确定仍要新增这笔交易吗？取消可保留表单。',
-        ].join('\n'))) return;
-        await transactionsService.create(payload);
+        try {
+          await transactionsService.create(payload);
+        } catch (err) {
+          const data = (err as { response?: { data?: { code?: string; candidate?: Candidate } } }).response?.data;
+          const existing = data?.candidate;
+          if (data?.code !== 'POSSIBLE_DUPLICATE' || !existing) throw err;
+          if (!window.confirm([
+            '可能重复，已有一笔相似交易',
+            [existing.date, existing.time.slice(0, 5), existing.author].join(' · '),
+            [existing.note, formatCurrency(existing.amount, existing.currency)].filter(Boolean).join(' · '),
+            '确定仍要新增这笔交易吗？取消可保留表单。',
+          ].join('\n'))) return;
+          await transactionsService.create(payload, existing);
+        }
         addToast({ title: '交易已添加' });
       }
 
@@ -471,21 +479,17 @@ function TransactionList({ query }: { query: string }) {
 
         // Match category/subcategory by name within the resolved type.
         const targetType = next.type;
-        const cat = r.category_name
-          ? categories.find(
-              (c) => c.type === targetType && c.name === r.category_name,
-            )
-          : undefined;
+        const cat = categories.find((c) => c.type === targetType &&
+          (r.rule_category_id ? c.id === r.rule_category_id : c.name === r.category_name));
         if (cat) {
           next.category_id = cat.id;
-          const sub = r.subcategory_name
-            ? (cat.subcategories ?? []).find((s) => s.name === r.subcategory_name)
-            : undefined;
+          const sub = cat.subcategories?.find((s) => r.rule_category_id
+            ? s.id === r.rule_subcategory_id : s.name === r.subcategory_name);
           next.subcategory_id = sub ? sub.id : '';
         }
         return next;
       });
-      addToast({ title: '识别完成，请核对信息', variant: 'success' });
+      addToast({ title: r.rule_category_id ? '已按商家规则分类，请核对信息' : '识别完成，请核对信息', variant: 'success' });
     } catch (err) {
       const msg =
         err && typeof err === 'object' && 'response' in err
@@ -753,7 +757,7 @@ function TransactionList({ query }: { query: string }) {
             <div key={monthKey}>
               <div className="flex items-center gap-2 mb-2 px-1">
                 <span className="text-sm font-semibold text-foreground">
-                  {dayjs(monthKey + '-01').format('YYYY年M月')}
+                  {monthKey ? dayjs(monthKey + '-01').format('YYYY年M月') : '按金额降序'}
                 </span>
                 <div className="flex-1 h-px bg-border" />
                 <div className="flex flex-col items-end text-xs tabular-nums">
@@ -794,7 +798,7 @@ function TransactionList({ query }: { query: string }) {
                             className="content-auto hover:bg-muted/40 transition-colors"
                           >
                             <td className="px-4 py-3 whitespace-nowrap tabular-nums">
-                              {dayjs(tx.date).format('MM-DD')}
+                              {monthKey ? dayjs(tx.date).format('MM-DD') : tx.date}
                             </td>
                             <td className="px-3 py-3 whitespace-nowrap">
                               <span className="inline-flex items-center gap-1.5">

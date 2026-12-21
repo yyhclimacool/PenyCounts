@@ -18,6 +18,7 @@ type CardProps = {
   batch: bookings.Booking;
   owner?: string;
   live?: Map<string, Transaction>;
+  rules?: bookings.MerchantRule[];
   categories: Category[];
   failed: boolean;
 };
@@ -77,12 +78,11 @@ function totals(items: bookings.BookingItem[], live?: Map<string, Transaction>) 
     (s.income ? '收入 ' : '支出 ') + formatCurrency(s.amount / 100, s.currency)).join(' · ');
 }
 
-export function BookingCard({ batch, owner, categories, live, failed }: CardProps) {
+export function BookingCard({ batch, owner, categories, live, rules, failed }: CardProps) {
   const user = useAuthStore((s) => s.user);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
   const [allow, setAllow] = useState<number[]>([]);
-  const [remembered, setRemembered] = useState<string[]>([]);
   const [error, setError] = useState('');
   const pending = batch.state === 'pending';
   const mine = owner === user?.id;
@@ -104,7 +104,8 @@ export function BookingCard({ batch, owner, categories, live, failed }: CardProp
     setError('');
     try {
       const next = await bookings.change(batch, action);
-      if (user?.id !== useAuthStore.getState().user?.id) return;
+      const current = useAuthStore.getState().user;
+      if (user?.id !== current?.id || user?.default_family_id !== current?.default_family_id) return;
       useChatStore.getState().applyBooking(next, !pending || next.state === 'recorded');
       if (action.action === 'confirm' && next.state === 'pending') {
         useToast.getState().toast({ title: '发现新的相似账单，请重新核对' });
@@ -122,7 +123,6 @@ export function BookingCard({ batch, owner, categories, live, failed }: CardProp
     try {
       await bookings.remember(name, category, sub);
       useDataStore.getState().invalidateRules();
-      setRemembered((prev) => [...prev, name]);
       useToast.getState().toast({ title: '已记住「' + name + '」的分类，可在设置中修改' });
     } catch {
       setError('保存规则失败，请重试');
@@ -136,7 +136,7 @@ export function BookingCard({ batch, owner, categories, live, failed }: CardProp
       <header className="flex items-center gap-1.5 bg-muted/50 px-3 py-2 text-xs font-medium">
         {pending ? <Clock3 className="size-4 text-amber-600" /> : <CircleCheck className="size-4 text-emerald-600" />}
         {pending ? '待确认 · 未入账' : '已记账'}
-        {multiple && <span className="ml-auto">{items.length} 笔</span>}
+        {multiple && <span className="ml-auto">{items.filter((i) => !i.undone && (!i.transaction_id || !live || live.has(i.transaction_id))).length} 笔</span>}
       </header>
       {failed && <p role="alert" className="p-2 text-xs text-destructive">最新账单或分类加载失败，请重新打开助手</p>}
       <div className="divide-y">
@@ -151,6 +151,13 @@ export function BookingCard({ batch, owner, categories, live, failed }: CardProp
           const sub = cat?.subcategories?.find((s) => s.id === row.subcategory_id);
           const path = [cat?.name, sub?.name].filter(Boolean).join(' / ');
           const name = item.merchant;
+          const rule = rules?.find((r) => r.merchant.toLowerCase() === name?.toLowerCase() && r.type === row.type);
+          const learned = rule && rule.category_id === row.category_id && rule.subcategory_id === row.subcategory_id;
+          const choice = item.previous_choice;
+          const usual = categories.find((c) => c.id === choice?.category_id);
+          const usualSub = usual?.subcategories?.find((s) => s.id === choice?.subcategory_id);
+          const suggest = choice && !rule && usual && (!choice.subcategory_id || usualSub)
+            && (choice.category_id !== row.category_id || choice.subcategory_id !== row.subcategory_id);
           const duplicate = item.duplicate;
           const canAct = mine && !changed && (pending || !!txn);
           return (
@@ -199,13 +206,19 @@ export function BookingCard({ batch, owner, categories, live, failed }: CardProp
                 </div>
               )}
               {changed && <p className="text-xs text-muted-foreground">账单已在别处修改，请在交易页处理。</p>}
-              {name && !pending && mine && txn && editing == null && (
+              {name && rules && suggest && canAct && editing == null && (
+                <button className="block py-1 text-left text-xs text-primary underline underline-offset-4"
+                  disabled={busy} onClick={() => act({ action: 'edit', index: i, entry: { ...item.entry, ...choice } })}>
+                  改为上两次的分类 · {[usual.name, usualSub?.name].filter(Boolean).join(' / ')}
+                </button>
+              )}
+              {name && rules && !pending && mine && txn && editing == null && !suggest && (
                 <div className="border-t border-dashed pt-2 text-xs text-muted-foreground">
-                  {(item.rule_applied && !changed) || remembered.includes(name)
+                  {learned
                     ? '已记住「' + name + '」的分类'
                     : <button className="text-left text-primary" disabled={busy}
                         onClick={() => remember(name, row.category_id, row.subcategory_id)}>
-                        {item.suggested && '下次也这样记？'}记住分类 · {name} → {path}
+                        {item.suggested && !rule && '下次也这样记？'}{rule ? '更新分类规则' : '记住分类'} · {name} → {path}
                       </button>}
                 </div>
               )}

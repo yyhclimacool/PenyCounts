@@ -23,6 +23,12 @@ pub struct Candidate {
     pub revision: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CategoryChoice {
+    pub category_id: Uuid,
+    pub subcategory_id: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub entry: CreateTransactionRequest,
@@ -30,6 +36,8 @@ pub struct Item {
     pub merchant: Option<String>,
     pub rule_applied: bool,
     pub suggested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_choice: Option<CategoryChoice>,
     pub duplicate: Option<Candidate>,
     pub similar_line: Option<usize>,
     pub transaction_id: Option<Uuid>,
@@ -45,6 +53,7 @@ impl Item {
             merchant: None,
             rule_applied: false,
             suggested: false,
+            previous_choice: None,
             duplicate: None,
             similar_line: None,
             transaction_id: None,
@@ -119,6 +128,23 @@ pub(super) async fn lock_family(conn: &mut PgConnection, family: Uuid) -> Result
     Ok(())
 }
 
+/// An AI response can arrive after the account left or switched this family.
+/// Re-check inside the write transaction as well as at the HTTP boundary.
+async fn lock_chat_family(conn: &mut PgConnection, auth: &AuthUser) -> Result<(), AppError> {
+    let current = sqlx::query_scalar::<_, Uuid>(
+        "SELECT u.default_family_id FROM users u
+         JOIN family_members m ON m.user_id=u.id AND m.family_id=u.default_family_id
+         WHERE u.id=$1 FOR SHARE OF u,m",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if current != Some(auth.family_id) {
+        return Err(AppError::FamilyChanged);
+    }
+    lock_family(conn, auth.family_id).await
+}
+
 pub async fn duplicate(
     conn: &mut PgConnection,
     family: Uuid,
@@ -128,7 +154,8 @@ pub async fn duplicate(
         "SELECT t.id,t.date,t.time,t.amount,t.currency,t.note,t.revision,u.nickname AS author
          FROM transactions t JOIN users u ON u.id=t.user_id
          WHERE t.family_id=$1 AND t.date=$2 AND t.amount=$3 AND t.currency=$4 AND t.type=$5
-           AND ((NULLIF(trim($6::text),'') IS NOT NULL AND lower(trim(t.note))=lower(trim($6)))
+           AND ((NULLIF(trim($6::text),'') IS NOT NULL AND
+                     lower(trim(split_part(t.note, ' · ', 1)))=lower(trim(split_part($6,' · ',1))))
                 OR (t.category_id=$7 AND (t.note IS NULL OR $6 IS NULL
                     OR abs(extract(epoch FROM t.time - $8::time)) <= 600)))
          ORDER BY abs(extract(epoch FROM t.time - $8::time)), t.id LIMIT 1",
@@ -186,8 +213,8 @@ pub(super) async fn post_item(
     auth: &AuthUser,
     item: &mut Item,
 ) -> Result<(), AppError> {
-    let txn = transaction::insert_transaction(conn, auth.user_id, auth.family_id, &item.entry)
-        .await?;
+    let txn =
+        transaction::insert_transaction(conn, auth.user_id, auth.family_id, &item.entry).await?;
     if let Some(gift) = &item.gift {
         social_gift::validate(gift)?;
         social_gift::insert_gift(conn, auth.user_id, auth.family_id, gift, Some(txn.id)).await?;
@@ -227,7 +254,7 @@ pub async fn start(
         return Err(AppError::Validation("每次请提交 1 至 50 笔账单".into()));
     }
     let mut conn = pool.begin().await?;
-    lock_family(&mut conn, auth.family_id).await?;
+    lock_chat_family(&mut conn, auth).await?;
     let message = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM chat_messages WHERE id=$1 AND family_id=$2 AND user_id=$3
          AND role='user' AND booking IS NULL FOR UPDATE",
@@ -277,7 +304,7 @@ pub async fn change(
     req: Change,
 ) -> Result<Booking, AppError> {
     let mut conn = pool.begin().await?;
-    lock_family(&mut conn, auth.family_id).await?;
+    lock_chat_family(&mut conn, auth).await?;
     let Json(mut batch) = sqlx::query_scalar::<_, Json<Booking>>(
         "SELECT booking FROM chat_messages WHERE id=$1 AND family_id=$2 AND user_id=$3
          AND booking IS NOT NULL FOR UPDATE",
@@ -331,16 +358,22 @@ pub async fn change(
         Action::Edit { index, entry } if pending || recorded => {
             let item = batch.items.get_mut(index).ok_or_else(stale)?;
             if let Some(gift) = &mut item.gift {
+                let Some([person]) = entry.members.as_deref() else {
+                    return Err(AppError::Validation("人情账单须保留一位往来对象".into()));
+                };
                 if entry.category_id != item.entry.category_id
                     || entry.subcategory_id != item.entry.subcategory_id
                     || entry.r#type != item.entry.r#type
-                    || entry.members.as_ref().is_none_or(|m| m.len() != 1)
+                    || person.trim().is_empty()
                 {
                     return Err(AppError::Validation(
                         "人情账单须保留原分类和一位往来对象".into(),
                     ));
                 }
-                gift.person_name = entry.members.as_ref().unwrap()[0].clone();
+                gift.person_name = person.trim().to_owned();
+                if entry.note != item.entry.note {
+                    gift.note.clone_from(&entry.note);
+                }
                 gift.date = entry.date;
                 gift.amount = entry.amount;
                 gift.currency = entry.currency.clone();
@@ -348,6 +381,7 @@ pub async fn change(
             if item.entry.category_id != entry.category_id
                 || item.entry.subcategory_id != entry.subcategory_id
             {
+                item.previous_choice = None;
                 item.rule_applied = false;
                 item.suggested = true;
             }
@@ -364,6 +398,16 @@ pub async fn change(
                     &item.entry,
                 )
                 .await?;
+                if let Some(gift) = &item.gift {
+                    sqlx::query(
+                        "UPDATE social_gifts SET note=$1 WHERE family_id=$2 AND transaction_id=$3",
+                    )
+                    .bind(&gift.note)
+                    .bind(auth.family_id)
+                    .bind(txn_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
                 item.posted(result);
             }
         }
@@ -377,11 +421,7 @@ pub async fn change(
                 }
                 let txn_id = lock_original(&mut conn, auth, item).await?;
                 // Both member allocations and linked gifts cascade with this entry.
-                sqlx::query("DELETE FROM transactions WHERE id=$1 AND family_id=$2")
-                    .bind(txn_id)
-                    .bind(auth.family_id)
-                    .execute(&mut *conn)
-                    .await?;
+                transaction::delete_transaction(&mut *conn, auth.family_id, txn_id).await?;
                 item.undone = true;
             }
             if batch.items.iter().all(|i| i.undone) {
@@ -452,6 +492,17 @@ pub async fn forget(pool: &PgPool, family: Uuid, id: Uuid) -> Result<(), AppErro
     Ok(())
 }
 
+pub(super) async fn match_rule(
+    pool: &PgPool,
+    family: Uuid,
+    kind: &str,
+    name: &str,
+) -> Result<Option<Rule>, AppError> {
+    Ok(sqlx::query_as::<_, Rule>(
+        "SELECT * FROM ai_merchant_rules WHERE family_id=$1 AND type=$2 AND lower(merchant)=lower($3)")
+        .bind(family).bind(kind).bind(name.trim()).fetch_optional(pool).await?)
+}
+
 // Repeated choices are a suggestion only. Never turn model guesses into a rule.
 pub async fn classify(
     pool: &PgPool,
@@ -466,24 +517,29 @@ pub async fn classify(
         return Ok(());
     }
     let row = &mut item.entry;
-    let rule:Option<Rule>=sqlx::query_as(
-        "SELECT * FROM ai_merchant_rules WHERE family_id=$1 AND type=$2 AND lower(merchant)=lower($3)")
-        .bind(family).bind(&row.r#type).bind(name).fetch_optional(pool).await?;
-    if let Some(rule) = rule {
+    if let Some(rule) = match_rule(pool, family, &row.r#type, name).await? {
         row.category_id = rule.category_id;
         row.subcategory_id = rule.subcategory_id;
         item.rule_applied = true;
     } else {
-        item.suggested = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM transactions WHERE family_id=$1 AND category_id=$2
-             AND subcategory_id IS NOT DISTINCT FROM $3 AND lower(trim(note))=lower($4) OFFSET 1)",
+        // Compare the last two matching entries, not arbitrary matching rows
+        // years apart separated by contradictory user corrections.
+        let recent = sqlx::query_as::<_, CategoryChoice>(
+            "SELECT category_id,subcategory_id FROM transactions
+             WHERE family_id=$1 AND type=$2 AND lower(trim(split_part(note,' · ',1)))=lower($3)
+             ORDER BY date DESC, time DESC, created_at DESC, id LIMIT 2",
         )
         .bind(family)
-        .bind(row.category_id)
-        .bind(row.subcategory_id)
+        .bind(&row.r#type)
         .bind(name)
-        .fetch_one(pool)
+        .fetch_all(pool)
         .await?;
+        if let [a, b] = recent.as_slice() {
+            if a == b {
+                item.suggested = true;
+                item.previous_choice = Some(a.clone());
+            }
+        }
     }
     Ok(())
 }
