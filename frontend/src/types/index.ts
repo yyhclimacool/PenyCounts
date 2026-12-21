@@ -254,6 +254,8 @@ export interface OcrAvailability {
 }
 
 export interface OcrResult {
+  rule_category_id?: string;
+  rule_subcategory_id?: string;
   amount?: string;
   type?: 'income' | 'expense';
   date?: string;

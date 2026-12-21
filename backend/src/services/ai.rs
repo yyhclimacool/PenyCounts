@@ -355,7 +355,7 @@ fn build_system_prompt(now: &DateTime<FixedOffset>, categories: &str, members: &
          ## 可用分类（含子分类）:\n{categories}\n\n\
          ## 已有人员:\n{members}\n\n\
          ## 工具选择\n\
-         1. 普通收支 → create_transaction。一次描述多笔时，所有新增必须在同一轮工具调用中给全，每笔调用一次。新增和改删分开处理。系统会展示卡片并确认，禁止口头声称已入账，全部完成后用列表汇总\n\
+         1. 普通收支 → create_transaction。一次描述多笔时必须使用一次 create_batch，按顺序给全所有账单。新增和改删分开处理。系统会展示卡片，禁止口头声称已入账\n\
          2. **人情往来**（给某人或收到某人的红包、礼金、随份子、压岁钱、见面礼、送礼物等，有明确的对方）→ create_social_gift。它会自动记一笔「人情往来/人情收入」账单（对方记为人员）并登记到人情簿，**不要再为同一笔调用 create_transaction**。没有具体对方的（如慈善捐款、请客吃饭）按普通收支记\n\
          3. 查账 → query_transactions；查人情 → query_social_gifts（包含人情分类下的全部账单）\n\
          4. 改/删普通账单 → 先 query_transactions 拿到 ID，再 update_transaction / delete_transaction\n\
@@ -622,19 +622,49 @@ fn spawn_persist(ctx: &ToolContext, base: DateTime<Utc>, seq: &mut i64, rows: Ve
 }
 
 async fn book_turn(
-    ctx: &ToolContext, tree: &ai_tools::CategoryTree, id: Uuid, message: &str, calls: &[PendingToolCall],
+    ctx: &ToolContext,
+    tree: &ai_tools::CategoryTree,
+    id: Uuid,
+    message: &str,
+    calls: &[PendingToolCall],
 ) -> Result<booking::Booking, String> {
-    if calls.len() > 50 || calls.iter().any(|c| !matches!(c.name.as_str(), "create_transaction" | "create_social_gift")) {
-        return Err("本次没有入账。请将新增与其他操作分开发送，每次不超过 50 笔".into());
+    let mut items = Vec::new();
+    if calls.len() == 1 && calls[0].name == "create_batch" {
+        for (index, args) in ai_tools::batch_args(&calls[0].args)?.iter().enumerate() {
+            let tool = match args["type"].as_str() {
+                Some("income" | "expense") => "create_transaction",
+                Some("give" | "receive") => "create_social_gift",
+                _ => return Err(format!("第 {} 笔收支方向不明确，整批未入账", index + 1)),
+            };
+            items.push(
+                ai_tools::prepare_item(ctx, tree, tool, args, Some(message))
+                    .await
+                    .map_err(|e| format!("第 {} 笔需要核对，整批未入账。{e}", index + 1))?,
+            );
+        }
+    } else {
+        if calls.len() > 50
+            || calls
+                .iter()
+                .any(|c| !matches!(c.name.as_str(), "create_transaction" | "create_social_gift"))
+        {
+            return Err("本次没有入账。请将新增与其他操作分开发送，每次不超过 50 笔".into());
+        }
+        for (index, call) in calls.iter().enumerate() {
+            items.push(
+                ai_tools::prepare_entry(ctx, tree, &call.name, &call.args, message)
+                    .await
+                    .map_err(|e| format!("第 {} 笔需要核对，整批未入账。{e}", index + 1))?,
+            );
+        }
     }
-    let mut items=Vec::with_capacity(calls.len());
-    for (index,call) in calls.iter().enumerate() {
-        let item = ai_tools::prepare_entry(ctx,tree,&call.name,&call.args,message).await
-            .map_err(|e| format!("第 {} 笔需要核对，整批未入账。{e}",index+1))?;
-        items.push(item);
-    }
-    let auth = AuthUser { user_id:ctx.user_id, family_id:ctx.family_id };
-    booking::start(&ctx.pool,&auth,id,items).await.map_err(|e|e.to_string())
+    let auth = AuthUser {
+        user_id: ctx.user_id,
+        family_id: ctx.family_id,
+    };
+    booking::start(&ctx.pool, &auth, id, items)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// HTTP client for streaming LLM calls.
@@ -746,8 +776,14 @@ pub async fn chat_stream(
     .await?;
 
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    let draft = history.iter()
+        .find(|m| m.booking.is_some())
+        .filter(|m| m.user_id == user_id)
+        .and_then(|m| m.booking.as_ref())
+        .filter(|b| b["state"] == "pending")
+        .and_then(|b| serde_json::from_value::<booking::Booking>(b.clone()).ok());
     messages.extend(replay_history(history));
-    let tools = ai_tools::definitions();
+    let tools = ai_tools::chat_definitions(draft.is_some());
 
     let api_key = llm_config.api_key.unwrap_or_default();
     let api_url = llm_config.api_url;
@@ -932,8 +968,31 @@ pub async fn chat_stream(
 
             tracing::debug!(iteration, count = calls.len(), "agent loop: executing tool calls");
 
-            if calls.iter().any(|c| matches!(c.name.as_str(),"create_transaction"|"create_social_gift")) {
-                match book_turn(&ctx,&tree,request_id,&message,&calls).await {
+            if calls.iter().any(|c| c.name == "revise_draft") {
+                if let Some(batch) = draft.as_ref().filter(|_| calls.len() == 1) {
+                    match ai_tools::revise_draft(&ctx, &tree, batch, &calls[0].args).await {
+                        Ok(updated) => {
+                            let note = if updated.state == booking::State::Cancelled {
+                                "已移除最后一笔草稿，未入账。"
+                            } else {
+                                "已更新待确认卡片，请核对后再确认。"
+                            };
+                            let data = json!({"success":true, "booking":updated});
+                            yield Ok(Event::default().event("tool_result").data(data.to_string()));
+                            spawn_persist(&ctx, persist_base, &mut persist_seq, vec![PersistRow {
+                                role: "assistant", content: note.into(), tool_calls: None, tool_call_id: None
+                            }]);
+                            yield Ok(Event::default().data(note));
+                        }
+                        Err(err) => yield Ok(Event::default().event("error").data(err)),
+                    }
+                } else {
+                    yield Ok(Event::default().event("error").data("请在待确认卡片中逐笔修改"));
+                }
+                break;
+            }
+            if calls.iter().any(|c| matches!(c.name.as_str(), "create_transaction" | "create_social_gift" | "create_batch")) {
+                match book_turn(&ctx, &tree, request_id, &message, &calls).await {
                     Ok(batch) => {
                         let data=json!({"success":true,"booking":batch});
                         yield Ok(Event::default().event("tool_result").data(data.to_string()));
@@ -945,6 +1004,10 @@ pub async fn chat_stream(
                 break;
             }
 
+            if calls.iter().filter(|c| ai_tools::tool_kind(&c.name) == ToolKind::Write).count() > 1 {
+                yield Ok(Event::default().event("error").data("请逐笔修改或删除。整批撤销请使用原记账卡片。"));
+                break;
+            }
             let tc_json: Vec<Value> = calls.iter().map(PendingToolCall::to_json).collect();
             let mut assistant_msg = json!({ "role": "assistant", "tool_calls": tc_json });
             if !turn_content.is_empty() {
@@ -1505,10 +1568,16 @@ pub async fn ocr_extract(
     }
 
     let json_str = extract_json_block(&content);
-    let result: OcrResult = serde_json::from_str(&json_str).map_err(|_| {
+    let mut result: OcrResult = serde_json::from_str(&json_str).map_err(|_| {
         AppError::BadRequest(format!("无法解析识别结果: {content}"))
     })?;
 
+    if let (Some(name), Some(kind)) = (&result.merchant, &result.r#type) {
+        if let Some(rule) = booking::match_rule(pool, family_id, kind, name).await? {
+            result.rule_category_id = Some(rule.category_id);
+            result.rule_subcategory_id = rule.subcategory_id;
+        }
+    }
     Ok(result)
 }
 

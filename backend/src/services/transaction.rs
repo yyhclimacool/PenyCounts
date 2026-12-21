@@ -9,6 +9,27 @@ use crate::models::{
     TransactionMember,
 };
 
+/// The UI checks duplicates and writes while holding the same family lock as
+/// the AI and MCP paths. A retry only acknowledges the exact preview it saw.
+pub async fn create_checked(
+    pool: &PgPool,
+    user: Uuid,
+    family: Uuid,
+    req: &CreateTransactionRequest,
+    accepted: Option<(Uuid, i64)>,
+) -> Result<Result<Transaction, super::booking::Candidate>, AppError> {
+    let mut tx = pool.begin().await?;
+    super::booking::lock_family(&mut tx, family).await?;
+    if let Some(candidate) = super::booking::duplicate(&mut tx, family, req).await? {
+        if Some((candidate.id, candidate.revision)) != accepted {
+            return Ok(Err(candidate));
+        }
+    }
+    let row = insert_transaction(&mut tx, user, family, req).await?;
+    tx.commit().await?;
+    Ok(Ok(row))
+}
+
 pub async fn create_transaction(
     pool: &PgPool,
     user_id: Uuid,

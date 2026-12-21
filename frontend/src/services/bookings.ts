@@ -4,6 +4,7 @@ import { api } from './api';
 import type { Transaction } from '@/types';
 
 export interface Candidate {
+  revision: number;
   id: string;
   date: string;
   time: string;
@@ -19,6 +20,7 @@ export interface BookingItem {
   merchant: string | null;
   rule_applied: boolean;
   suggested: boolean;
+  previous_choice?: { category_id: string; subcategory_id: string | null };
   duplicate: Candidate | null;
   similar_line: number | null;
   transaction_id: string | null;
@@ -58,10 +60,6 @@ export async function change(batch: Booking, action: Action) {
     version: batch.version, ...action,
   });
   return response.data;
-}
-
-export async function findDuplicate(entry: CreateTransactionPayload) {
-  return (await api.post<Candidate | null>('/ai/duplicates', entry)).data;
 }
 
 // Resolve cards in bounded pages instead of fetching each transaction separately.

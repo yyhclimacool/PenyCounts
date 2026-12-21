@@ -499,3 +499,292 @@ async fn settings_and_csv_distinguish_same_named_system_and_custom_categories(po
         vec![("custom".into(), false), ("system".into(), true)]
     );
 }
+
+mod ai_booking {
+    use super::*;
+    use crate::middleware::AuthUser;
+    use crate::services::booking::{self, Action, Change, Item, State};
+
+    async fn setup(pool: &PgPool) -> (AuthUser, ai_tools::ToolContext, ai_tools::CategoryTree) {
+        let (user_id, family_id) = fixture(pool).await;
+        let auth = AuthUser { user_id, family_id };
+        let ctx = ai_tools::ToolContext {
+            pool: pool.clone(),
+            user_id,
+            family_id,
+            now: chrono::Utc::now().fixed_offset(),
+        };
+        (
+            auth,
+            ctx,
+            ai_tools::CategoryTree::load(pool, family_id).await.unwrap(),
+        )
+    }
+
+    async fn message(ctx: &ai_tools::ToolContext) -> Uuid {
+        sqlx::query_scalar("INSERT INTO chat_messages(user_id,family_id,role,content) VALUES ($1,$2,'user','记账') RETURNING id")
+            .bind(ctx.user_id).bind(ctx.family_id).fetch_one(&ctx.pool).await.unwrap()
+    }
+
+    async fn coffee(
+        ctx: &ai_tools::ToolContext,
+        tree: &ai_tools::CategoryTree,
+        amount: u32,
+    ) -> Item {
+        ai_tools::prepare_entry(ctx,tree,"create_transaction",&json!({
+            "type":"expense","amount":amount,"category_name":"餐饮美食","merchant":"咖啡店","members":["甲","乙"]
+        }).to_string(),"咖啡店").await.unwrap()
+    }
+
+    async fn counts(pool: &PgPool) -> (i64, i64, i64) {
+        sqlx::query_as("SELECT (SELECT count(*) FROM transactions),(SELECT count(*) FROM social_gifts),(SELECT count(*) FROM transaction_members)")
+            .fetch_one(pool).await.unwrap()
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn mixed_batch_is_editable_before_commit_and_reversible_once(pool: PgPool) {
+        let (auth, ctx, tree) = setup(&pool).await;
+        let gift = ai_tools::prepare_entry(
+            &ctx,
+            &tree,
+            "create_social_gift",
+            r#"{"type":"give","person_name":"小林","occasion":"生日","amount":200}"#,
+            "生日红包",
+        )
+        .await
+        .unwrap();
+        let id = message(&ctx).await;
+        let items = vec![coffee(&ctx, &tree, 20).await, gift];
+        let draft = booking::start(&pool, &auth, id, items).await.unwrap();
+        assert_eq!(draft.state, State::Pending);
+        assert_eq!(counts(&pool).await, (0, 0, 0));
+        let history = ai::get_chat_history(&pool, ctx.family_id).await.unwrap();
+        assert_eq!(history[0].booking.as_ref().unwrap()["state"], "pending");
+        let edit = ai_tools::revise_draft(&ctx, &tree, &draft, r#"{"line":2,"amount":"188.80"}"#)
+            .await
+            .unwrap();
+        let confirm = |version| Change {
+            version,
+            action: Action::Confirm {
+                allow_duplicates: vec![],
+            },
+        };
+        assert!(matches!(
+            booking::change(&pool, &auth, id, confirm(draft.version)).await,
+            Err(AppError::Conflict(_))
+        ));
+        let (first, second) = tokio::join!(
+            booking::change(&pool, &auth, id, confirm(edit.version)),
+            booking::change(&pool, &auth, id, confirm(edit.version))
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        let batch = first.or(second).unwrap();
+        assert_eq!(counts(&pool).await, (2, 1, 3));
+        let amount: Decimal = sqlx::query_scalar("SELECT amount FROM social_gifts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(amount, Decimal::new(18880, 2));
+        let undo = || Change {
+            version: batch.version,
+            action: Action::Undo { index: None },
+        };
+        let reversed = booking::change(&pool, &auth, id, undo()).await.unwrap();
+        assert_eq!(reversed.state, State::Undone);
+        assert!(booking::change(&pool, &auth, id, undo()).await.is_err());
+        assert_eq!(counts(&pool).await, (0, 0, 0));
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn duplicate_candidates_require_review_even_when_created_after_preview(pool: PgPool) {
+        let (auth, ctx, tree) = setup(&pool).await;
+        let item = coffee(&ctx, &tree, 19).await;
+        let id = message(&ctx).await;
+        let batch = booking::start(
+            &pool,
+            &auth,
+            id,
+            vec![item.clone(), coffee(&ctx, &tree, 23).await],
+        )
+        .await
+        .unwrap();
+        let other = message(&ctx).await;
+        let single = booking::start(&pool, &auth, other, vec![item.clone()])
+            .await
+            .unwrap();
+        assert_eq!(single.state, State::Recorded);
+        let confirm = |version| Change {
+            version,
+            action: Action::Confirm {
+                allow_duplicates: vec![0],
+            },
+        };
+        let reviewed = booking::change(&pool, &auth, id, confirm(batch.version))
+            .await
+            .unwrap();
+        assert_eq!(reviewed.state, State::Pending);
+        let candidate = reviewed.items[0].duplicate.as_ref().unwrap();
+        assert_eq!(Some(candidate.id), single.items[0].transaction_id);
+        assert_eq!(counts(&pool).await, (1, 0, 2));
+        let repeated =
+            transaction::create_checked(&pool, ctx.user_id, ctx.family_id, &item.entry, None)
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(repeated.id, candidate.id);
+        let posted = booking::change(&pool, &auth, id, confirm(reviewed.version))
+            .await
+            .unwrap();
+        assert_eq!(posted.state, State::Recorded);
+        assert_eq!(counts(&pool).await, (3, 0, 6));
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn external_change_blocks_entire_undo_and_stale_draft_edits(pool: PgPool) {
+        let (auth, ctx, tree) = setup(&pool).await;
+        let id = message(&ctx).await;
+        let draft = booking::start(
+            &pool,
+            &auth,
+            id,
+            vec![coffee(&ctx, &tree, 3).await, coffee(&ctx, &tree, 4).await],
+        )
+        .await
+        .unwrap();
+        let posted = booking::change(
+            &pool,
+            &auth,
+            id,
+            Change {
+                version: 1,
+                action: Action::Confirm {
+                    allow_duplicates: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            ai_tools::revise_draft(&ctx, &tree, &draft, r#"{"line":1,"amount":99}"#)
+                .await
+                .is_err()
+        );
+        let second = &posted.items[1];
+        let mut edit = second.entry.clone();
+        edit.amount = Decimal::from(24);
+        transaction::update_transaction(
+            &pool,
+            ctx.user_id,
+            ctx.family_id,
+            second.transaction_id.unwrap(),
+            edit,
+        )
+        .await
+        .unwrap();
+        let undo = Change {
+            version: posted.version,
+            action: Action::Undo { index: None },
+        };
+        assert!(matches!(
+            booking::change(&pool, &auth, id, undo).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(counts(&pool).await, (2, 0, 4));
+        assert_eq!(
+            transaction::get_transaction(&pool, ctx.family_id, second.transaction_id.unwrap())
+                .await
+                .unwrap()
+                .amount,
+            Decimal::from(24)
+        );
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn repeated_categories_suggest_a_choice_without_saving_or_applying_it(pool: PgPool) {
+        let (_, ctx, tree) = setup(&pool).await;
+        let usual = Uuid::parse_str("a1000000-0000-4000-8000-000000000002").unwrap();
+        for amount in [3, 4] {
+            let mut item = coffee(&ctx, &tree, amount).await;
+            assert!(!item.suggested);
+            item.entry.category_id = usual;
+            item.entry.note = Some(format!("咖啡店 · 订单 {amount}"));
+            transaction::create_transaction(&pool, ctx.user_id, ctx.family_id, item.entry)
+                .await
+                .unwrap();
+        }
+        let suggestion = coffee(&ctx, &tree, 5).await;
+        assert!(suggestion.suggested);
+        assert!(!suggestion.rule_applied);
+        assert_eq!(suggestion.previous_choice.unwrap().category_id, usual);
+        assert_ne!(suggestion.entry.category_id, usual);
+        assert!(booking::rules(&pool, ctx.family_id).await.unwrap().is_empty());
+
+        // Same date and time, later insertion. A different choice ends the streak.
+        transaction::create_transaction(&pool, ctx.user_id, ctx.family_id, suggestion.entry)
+            .await
+            .unwrap();
+        assert!(!coffee(&ctx, &tree, 6).await.suggested);
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn merchant_rules_and_chat_writes_respect_family_and_explicit_choices(pool: PgPool) {
+        let (auth, ctx, tree) = setup(&pool).await;
+        let rule = booking::remember(
+            &pool,
+            ctx.family_id,
+            serde_json::from_value(json!({
+                "merchant":"咖啡店","category_id":"a1000000-0000-4000-8000-000000000002"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let inferred = coffee(&ctx, &tree, 10).await;
+        assert!(inferred.rule_applied);
+        assert_eq!(inferred.entry.category_id, rule.category_id);
+        let specified = ai_tools::prepare_entry(
+            &ctx,
+            &tree,
+            "create_transaction",
+            r#"{"type":"expense","amount":20,"category_name":"餐饮美食","merchant":"咖啡店"}"#,
+            "咖啡店算餐饮美食",
+        )
+        .await
+        .unwrap();
+        assert!(!specified.rule_applied);
+        assert_ne!(specified.entry.category_id, rule.category_id);
+        let id = message(&ctx).await;
+        let mut tx = pool.begin().await.unwrap();
+        let new_family = family::create_default_family(&mut tx, ctx.user_id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(booking::rules(&pool, new_family).await.unwrap().is_empty());
+        assert!(matches!(
+            booking::start(&pool, &auth, id, vec![inferred]).await,
+            Err(AppError::FamilyChanged)
+        ));
+        assert_eq!(counts(&pool).await, (0, 0, 0));
+    }
+
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn chat_lookup_uses_the_same_filters_and_amount_order_as_the_ledger(pool: PgPool) {
+        let (_, ctx, _) = setup(&pool).await;
+        transaction::import_csv(&pool,ctx.user_id,ctx.family_id,"日期,收支,金额,人员,备注\n2026/02/01,支出,10,甲,咖啡\n2026/01/02,支出,15,甲,咖啡\n2026/01/02,支出,28,乙,咖啡\n").await.unwrap();
+        let result=ai_tools::execute(&ctx,"query_transactions",r#"{"start_date":"2026-01-01","end_date":"2026-02-28","member_name":"甲","keyword":"咖啡","sort_by":"amount_desc","limit":1}"#).await.unwrap();
+        let link = result.link.unwrap();
+        let filter = serde_json::from_value(link["filters"].clone()).unwrap();
+        let page = transaction::list_transactions(&pool, ctx.family_id, filter)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.data[0].amount, Decimal::from(15));
+        assert!(result.text.contains(&page.data[0].id.to_string()));
+    }
+}

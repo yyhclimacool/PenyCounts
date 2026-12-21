@@ -253,6 +253,119 @@ pub fn definitions() -> Value {
     ])
 }
 
+/// Only chat has a confirmation UI. Keep these tools out of the MCP schemas.
+/// A single array also works for providers without parallel function calls.
+pub(super) fn chat_definitions(has_draft: bool) -> Value {
+    let mut tools = definitions();
+    let mut fields = json!({});
+    for tool in tools.as_array().into_iter().flatten() {
+        let schema = &tool["function"];
+        let name = schema["name"].as_str().unwrap_or_default();
+        if matches!(name, "create_transaction" | "create_social_gift") {
+            for (key, spec) in schema["parameters"]["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+            {
+                fields[key] = spec.clone();
+            }
+        }
+    }
+    fields["type"] = json!({"type":"string","enum":["expense","income","give","receive"],
+        "description":"普通支出或收入为 expense 或 income，人情送出或收到为 give 或 receive"});
+    if let Some(list) = tools.as_array_mut() {
+        list.push(function("create_batch", "一次新增多笔，按原文顺序全部放入 entries 数组，等待用户在卡片确认。普通账单必填 category_name，人情必填 person_name 和 occasion。",
+            json!({"entries":{"type":"array","minItems":2,"maxItems":50,"items":{
+                "type":"object","properties":fields,"required":["type","amount"]
+            }}}), &["entries"]));
+        if has_draft {
+            list.push(function("revise_draft", "修改或移除本人最近一张待确认卡片中的一行，不会入账。line 从 1 开始，未指定行时先询问。只能在卡片上确认入账。",
+                json!({
+                    "line":{"type":"integer","minimum":1},
+                    "remove":{"type":"boolean","description":"用户明确要求去掉这笔时才填 true"},
+                    "amount":{"type":"number"},
+                    "note":{"type":"string"},
+                    "date":{"type":"string","description":"YYYY-MM-DD"},
+                    "time":{"type":"string","description":"HH:MM"},
+                    "category_name":{"type":"string"},
+                    "subcategory_name":{"type":"string"},
+                    "members":{"type":"array","items":{"type":"string"}}
+                }), &["line"]));
+        }
+    }
+    tools
+}
+
+pub(super) fn batch_args(raw: &str) -> Result<Vec<Value>, String> {
+    let args = parse_args(raw)?;
+    let entries = args["entries"].as_array().ok_or("缺少账单列表")?;
+    if !(2..=50).contains(&entries.len()) {
+        return Err("批量记账需要 2 至 50 笔".into());
+    }
+    Ok(entries.clone())
+}
+
+pub(super) async fn revise_draft(
+    ctx: &ToolContext,
+    tree: &CategoryTree,
+    draft: &booking::Booking,
+    raw: &str,
+) -> Result<booking::Booking, String> {
+    let args = parse_args(raw)?;
+    let index = args["line"]
+        .as_u64()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("请指定要修改的行号")?;
+    let item = draft.items.get(index).ok_or("请核对待确认卡片的行号")?;
+    let action = if args["remove"].as_bool() == Some(true) {
+        booking::Action::Remove { index }
+    } else {
+        let mut entry = item.entry.clone();
+        if let Some(amount) = arg_amount(&args, "amount")? {
+            entry.amount = amount;
+        }
+        if let Some(date) = arg_date(&args, "date")? {
+            entry.date = date;
+        }
+        if args.get("time").is_some() {
+            entry.time = arg_time(&args, "time").ok_or("时间格式应为 HH:MM")?;
+        }
+        if let Some(note) = args["note"].as_str() {
+            entry.note = Some(note.trim().to_owned());
+        }
+        if let Some(members) = arg_list(&args, "members") {
+            entry.members = Some(members);
+        }
+        if args.get("category_name").is_some() || args.get("subcategory_name").is_some() {
+            let name = arg_str(&args, "category_name")
+                .or_else(|| tree.category(entry.category_id).map(|c| c.name.as_str()))
+                .ok_or("请指定分类")?;
+            let (cat, sub) =
+                tree.resolve(&entry.r#type, name, arg_str(&args, "subcategory_name"))?;
+            entry.category_id = cat.id;
+            entry.subcategory_id = sub.map(|s| s.id);
+        }
+        booking::Action::Edit { index, entry }
+    };
+    let auth = crate::middleware::AuthUser {
+        user_id: ctx.user_id,
+        family_id: ctx.family_id,
+    };
+    // The version check prevents an edit racing a confirmation from mutating a posted row.
+    booking::change(
+        &ctx.pool,
+        &auth,
+        draft.id,
+        booking::Change {
+            version: draft.version,
+            action,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // ── Argument parsing ─────────────────────────────────────────────────
 //
 // Models are sloppy with types ("50" vs 50, "2026/9/1", amounts with "元"), so
@@ -635,10 +748,14 @@ pub(super) async fn prepare_item(
         .filter(|m| m.chars().count() <= 100
             && message.is_none_or(|text| text.to_lowercase().contains(&m.to_lowercase())))
         .map(String::from);
+    let note = match (&merchant, note) {
+        (Some(name), Some(text)) if message.is_some() && !text.contains(name) => Some(format!("{name} · {text}")),
+        (_, note) => note.or_else(||merchant.clone()),
+    };
     let mut item = booking::Item::new(CreateTransactionRequest {
         category_id: category.id, subcategory_id: sub.map(|s| s.id), r#type: kind.into(),
         amount, currency, date, time, members: arg_list(args, "members"),
-        note: note.or_else(||merchant.clone()), location: None,
+        note, location: None,
     });
     item.merchant = merchant;
     booking::classify(&ctx.pool,ctx.family_id,&mut item,explicit).await.map_err(db_err)?;

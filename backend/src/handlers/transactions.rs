@@ -82,11 +82,19 @@ pub async fn get_transaction(
     Ok(Json(txn))
 }
 
+#[derive(serde::Deserialize)]
+pub struct DuplicateCheck {
+    check_duplicate: Option<bool>,
+    accepted_id: Option<Uuid>,
+    accepted_revision: Option<i64>,
+}
+
 pub async fn create_transaction(
     State(state): State<AppState>,
     auth: AuthUser,
+    Query(check): Query<DuplicateCheck>,
     Json(req): Json<CreateTransactionRequest>,
-) -> Result<(StatusCode, Json<Transaction>), AppError> {
+) -> Result<axum::response::Response, AppError> {
     tracing::debug!(
         user_id = %auth.family_id,
         r#type = %req.r#type,
@@ -101,10 +109,23 @@ pub async fn create_transaction(
         members = ?req.members,
         "create_transaction: received request"
     );
-    let txn =
-        services::transaction::create_transaction(&state.pool, auth.user_id, auth.family_id, req).await?;
+    let txn = if check.check_duplicate == Some(true) {
+        let accepted = check.accepted_id.zip(check.accepted_revision);
+        match services::transaction::create_checked(
+            &state.pool, auth.user_id, auth.family_id, &req, accepted,
+        ).await? {
+            Ok(txn) => txn,
+            Err(candidate) => {
+                return Ok((StatusCode::CONFLICT, Json(serde_json::json!({
+                    "code":"POSSIBLE_DUPLICATE", "error":"发现相似交易", "candidate":candidate
+                }))).into_response());
+            }
+        }
+    } else {
+        services::transaction::create_transaction(&state.pool, auth.user_id, auth.family_id, req).await?
+    };
     tracing::info!(txn_id = %txn.id, amount = %txn.amount, "create_transaction: created successfully");
-    Ok((StatusCode::CREATED, Json(txn)))
+    Ok((StatusCode::CREATED, Json(txn)).into_response())
 }
 
 pub async fn update_transaction(
